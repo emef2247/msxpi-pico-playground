@@ -1,0 +1,117 @@
+; i8251_msxpi PIO プログラム
+;
+; ピン配置は msx_bus_logger と同一
+; （ピーガー氏の MSXπ.pdf 由来、本人の無印 MSXpi で実証済み）:
+;   GPIO0-15  : A0-A15
+;   GPIO16-23 : D0-D7
+;   GPIO24    : /RD
+;   GPIO25    : /WR
+;   GPIO26    : /IORQ
+;   GPIO27    : /SLTSL（不使用）
+;   GPIO28    : /WAIT（PIO では触らない。C 側が SIO 出力 High に保持し続ける）
+;   GPIO29    : BUSDIR（触らない。サイドセットも使わない）
+;
+; 配置: 読み応答は PIO0 の SM1、書き込みサンプラは PIO1 の SM0。
+; PIO の命令メモリはブロック毎に 32 語しかないため、2 つのプログラムは
+; 別ブロックに分ける。GPIO の入力は全ペリフェラルへ常時供給される
+; （ロガーが SIO 機能の GPIO24-26 を PIO から読めているのが実証）ので、
+; PIO1 側のサンプラも同じパッドを観測できる。
+;
+; 設定（C側）:
+;   書き込みサンプラ（PIO1 SM0）: in_base=GPIO0, jmp_pin=GPIO26(/IORQ),
+;                            in_shift=左, autopush 無効（手動 push）
+;   読み応答（PIO0 SM1）        : in_base=GPIO0, out_base=GPIO16,
+;                            jmp_pin=GPIO26(/IORQ), in_shift=左,
+;                            out_shift=右, autopull/autopush 無効,
+;                            pull threshold=24（!osre 判定用、下記）
+
+; ===== 書き込みサンプラ（PIO1 SM0） =====
+; I/O 書き込みサイクルを検出し、(アドレス, データ) を CPU へ送る。
+; /IORQ が High のメモリサイクルは対象外。
+; 送るワード: [15:0]=A0-A15, [23:16]=D0-D7（ロガーのサンプル形式と同じ）
+.program i8251_wr_sampler
+.wrap_target
+wait_wr:
+    wait 0 gpio 25          ; /WR が Low になるまで待つ
+    jmp pin, wait_wr_hi     ; /IORQ が High = メモリサイクル → 対象外
+    in pins, 24             ; GPIO0-23 を一括サンプル
+    push noblock            ; CPU へ送る（PUSH で ISR はクリアされる）
+wait_wr_hi:
+    wait 1 gpio 25          ; /WR が High に戻るまで待つ
+.wrap
+
+; ===== 読み応答（PIO0 SM1） =====
+; I/O 読みサイクル（40h-42h、有効時のみ）へ、そのサイクルの中で応答する。
+;
+; 応答値は「ステージングワード」として CPU が事前に TX FIFO へ置く（32bit）:
+;   byte0 [7:0]   : ポート 40h の読み値（96h）
+;   byte1 [15:8]  : ポート 41h の読み値（状態バイト）
+;   byte2 [23:16] : ポート 42h の読み値（PC→MSX リングの先頭バイト。まだ消費しない）
+;   byte3 [31:24] : 有効マーク（有効時 FFh）。43h の排除にも使う（下記）
+;   無効時はワード全体が 0。
+;
+; Y = 現在のステージングワード（保持用）, X = その鏡像。
+; pull noblock は FIFO が空なら X を OSR へコピーする（RP2040 データシート
+; 3.4.7.2 の規定動作）ので、新しいワードが来ていなければ前回分が再利用され、
+; 来ていれば差し替わる。pull はサイクルの内側にあるため、
+; 「40h へ 69h 書き込み → 直後の 40h 読み」という並びでも、
+; 書き込みを受けて CPU が置いた有効ワードが、その読みサイクルに間に合う。
+;
+; 駆動の開始（out pindirs）と解放（pindirs=0）はこのプログラムの中で完結し、
+; 解放は /RD の立ち上がりに結び付いている。CPU は解放に関与しない。
+; 値は out pins で先にラッチしてから駆動を開始するので、
+; 駆動開始の瞬間に古い値が出ることはない。
+;
+; 43h の排除: デコード（A7:A6=01, A5:A2=0）は 40h-43h を通す。
+; 値の選択で k=3 の場合は byte0-2 を全部捨てた後 OSR のシフトカウントが
+; 24 に達する。pull threshold を 24 に設定してあるので、この時点で
+; !osre（OSR が空でない）が偽になり、駆動せずに抜ける。
+; k=2 ではカウント 16 で byte2 が残るため、通常どおり応答する。
+;
+; 応答した読みは、ポート番号 k（40h→0, 41h→1, 42h→2）を CPU へ push する。
+; CPU は k=2 を受けたら PC→MSX リングの読み添字を 1 つ進め、
+; 状態が変われば新しいステージングワードを置く。
+.program i8251_rd_server
+.wrap_target
+wait_rd:
+    wait 0 gpio 24          ; /RD が Low になるまで待つ
+    jmp pin, cyc_end        ; /IORQ が High = メモリサイクル → 応答しない
+    pull noblock            ; OSR = 新しいステージングワード（無ければ X の鏡像）
+    mov y, osr              ; Y = ステージングワード
+    jmp !y, cyc_end         ; ワード 0 = 無効状態 → 応答しない
+    in pins, 8              ; A0-A7 をサンプル
+    mov osr, isr
+    out x, 2                ; X = A1:A0（= ポート番号 k）
+    mov isr, x              ; ISR = k（応答イベント用に保持）
+    out x, 4                ; X = A5:A2
+    jmp !x, c2              ; A5:A2 = 0 のときだけ次へ
+    jmp cyc_end
+c2:
+    out x, 2                ; X = A7:A6
+    jmp x--, d1             ; X >= 1 なら d1 へ（X は減る）。X = 0 は範囲外
+    jmp cyc_end
+d1:
+    jmp x--, cyc_end        ; 残りが 1 以上（元の X >= 2）は範囲外。
+                            ; ちょうど 0（元の X = 1 = A7:A6 が 01）のときだけ serve へ落ちる
+serve:
+    mov osr, y              ; OSR = ステージングワード（シフトカウントは 0 に戻る）
+    mov x, isr              ; X = k
+    jmp x--, b_shift        ; k >= 1 ならバイト捨てループへ
+    jmp b_have
+b_shift:
+    out null, 8             ; 値バイトを 1 つ捨てる
+    jmp x--, b_shift
+b_have:
+    jmp !osre, b_drive      ; 値バイトが残っている（k <= 2）ときだけ駆動へ
+    jmp cyc_end             ; k = 3（43h）は OSR が空 → 応答しない
+b_drive:
+    out pins, 8             ; 値バイトを D0-D7 の出力ラッチへ
+    mov osr, !null
+    out pindirs, 8          ; pindirs = FFh → 駆動開始（値は確定済み）
+    push noblock            ; CPU へ応答イベント（ISR = k）を送る
+cyc_end:
+    wait 1 gpio 24          ; /RD が High に戻るまで待つ
+    mov osr, null
+    out pindirs, 8          ; pindirs = 0 → バスを解放する
+    mov x, y                ; X = ステージングワードの鏡像を復元（次回 pull 用）
+.wrap
