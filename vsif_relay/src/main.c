@@ -135,16 +135,28 @@ static void pio_init_relay(void) {
         pio_gpio_init(relay_pio, i);
         pio_sm_set_consecutive_pindirs(relay_pio, relay_sm, i, 1, false);
     }
-    /* /WAIT は side-set で駆動する */
+    pio_sm_init(relay_pio, relay_sm, offset, &c);   /* SM はまだ有効化しない */
+
+    /* /WAIT の引き継ぎ: ピンを PIO の出力にする前に、side-set の出力値を
+     * 先に 1（解放）へしておく。SM 停止中に pio_sm_exec で先頭命令
+     * （nop side 1）を1回実行すると side-set 出力が 1 になるので、
+     * 出力へ切り替えた瞬間に /WAIT が Low へ落ちることはない。
+     * ピンがまだ入力の間は enter_safe_state のプルアップが High を保ち、
+     * それまではロガーと同じく SIO 出力 High で解放を維持している。 */
+    pio_sm_exec(relay_pio, relay_sm, vsif_relay_program_instructions[0]);
     pio_gpio_init(relay_pio, PIN_WAIT);
     pio_sm_set_consecutive_pindirs(relay_pio, relay_sm, PIN_WAIT, 1, true);
-
-    pio_sm_init(relay_pio, relay_sm, offset, &c);
-    pio_sm_set_enabled(relay_pio, relay_sm, true);
 
     gpio_init(PICO_DEFAULT_LED_PIN);
     gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
     gpio_put(PICO_DEFAULT_LED_PIN, 0);
+}
+
+/* core1 がサンプルを受け取れるようになってから SM を動かす。
+ * SM を先に有効化すると、有効化から core1 起動までの間に来た
+ * 自ポート宛の読みが、応答者不在のまま /WAIT で駐車してしまう。 */
+static void relay_start(void) {
+    pio_sm_set_enabled(relay_pio, relay_sm, true);
 }
 
 /* ===== core1: バス応答 =====
@@ -158,8 +170,7 @@ static void core1_responder(void) {
         uint32_t raw = pio_sm_get_blocking(relay_pio, relay_sm);
         uint8_t addr = (uint8_t)(raw & 0xFF);
         uint8_t data = (uint8_t)((raw >> 16) & 0xFF);
-        bool is_read  = !(raw & (1u << 24));    /* /RD が Low */
-        bool is_write = !(raw & (1u << 25));    /* /WR が Low */
+        bool is_write = !(raw & (1u << 25));    /* /WR が Low（書き込みサンプルの印） */
 
         if (is_write) {
             /* 書き込みは PIO が /WAIT をかけていないので、ここは素通し処理のみ。
@@ -169,11 +180,12 @@ static void core1_responder(void) {
             }
             continue;
         }
-        if (!is_read) continue;                 /* 念のため（通常は来ない） */
 
-        /* ここに来た読みは PIO の粗い判定（40h-7Fh）を通過したもので、
-         * PIO が /WAIT を保持中。40h-43h 以外は駆動せずに解放する
-         * （実デバイスがいるポートでは、そのデバイスの値を Z80 が読む）。 */
+        /* ここに来た読みは、PIO が 40h-43h と完全デコードして /WAIT で
+         * 駐車させたものだけ。サンプルのビット判定で読みに見えない場合
+         * でも、解放トークンは必ず返すこと。返し忘れると Z80 が /WAIT で
+         * 止まり続け、本体ごとハングする。駆動しない場合（未有効化など）
+         * も、値を出さずにトークンだけ返して解放する。 */
         bool    drive = false;
         bool    pop_after = false;
         uint8_t byte = 0;
@@ -310,6 +322,7 @@ int main(void) {
     enter_safe_state();
     pio_init_relay();
     multicore_launch_core1(core1_responder);
+    relay_start();              /* 応答者（core1）が立ってから SM を有効化 */
     core0_ingress();
     return 0;
 }
