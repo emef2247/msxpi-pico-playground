@@ -1,23 +1,52 @@
 /*
- * i8251_msxpi - 疑似 i8251 ファームウェア（無印 MSXpi 対応版）
+ * i8251_msxpi - 疑似 i8251 ファームウェア（無印 MSXpi 対応版）v2
  *
  * MSX 側からは拡張 I/O ポート 40h-42h の i8251 互換デバイスに、
- * PC 側からは USB CDC デバイスに見える。
- * 土台は msx_bus_logger（本人の無印 MSXpi で実証済み）で、
- * ピン配置と enter_safe_state() はそのまま使っている。
+ * PC 側からは USB CDC デバイスに見える。相手は VGM_mpi.rom。
  *
- * ピーガー氏の i8251.uf2（typeA 向け）を本人の基板で使うと MSX が
- * 起動しなかった原因は、/RD・/WR・/WAIT を一度も駆動せず入力＋
- * プルダウンのままにしていたこと（リバースエンジニアリングで確認）。
- * 本ファームウェアではロガーと同じく、この 3 本を最初に SIO 出力 High
- * にし、そのまま保持し続ける。
+ * 方針（2026-12-28 本人指示）: ピーガー氏の i8251.uf2（typeA 向け）
+ * をバイナリから復元した実装そのままにし、意図的な違いは
+ * 「ロガーの安全な初期化」だけにする。v1 の自前設計
+ * （ステージングワード方式）は実機で有無判定（40h へ 69h 書き込み
+ * → 40h 読みで 96h）を通過しなかったため廃止した。
  *
- * /BUSDIR（GPIO29）はロガーと違い駆動する。MSX の仕様では、
- * カートリッジがデータを送る間 /BUSDIR を Low にして本体（および
- * 拡張スロット）のデータバスバッファの向きを切り替える必要がある
- * （観測だけのロガーには不要だった）。読み応答 SM のサイドセットで、
- * データバスを駆動している間だけ Low、それ以外は High にする。
- * ピーガー氏の i8251.uf2 も同じサイドセットの形である。
+ * 彼の実装に合わせているもの:
+ *   - PIO プログラム（PIO0 SM0 = 書き込みサンプラ、SM1 = 読み応答）
+ *     は彼の命令語と一語単位で同一（ビルド時に照合する）。
+ *     配置も彼と同じく、サンプラがオフセット 0、読み応答が 4。
+ *   - SM 設定レジスタ値（pinctrl 0x00807410 / 0x40807410、
+ *     shiftctrl 0x01890000、clkdiv 1.0、jmp_pin = GPIO26）。
+ *   - 起動手順: コア電圧 1.20V → 10ms → check_sys_clock_khz
+ *     (250000) → 失敗時は彼の文面を表示 → 成否によらず
+ *     set_sys_clock_pll で適用（彼の main の命令順どおり）。
+ *   - CPU 側は単一コアのポーリングループで、書き込みサンプルを
+ *     処理し、読みサンプル1つにつき応答ワードをちょうど1つ
+ *     SM1 の TX FIFO へ生書きする（彼のループと同じ意味論）。
+ *     応答ワードは 0xFFFFFF00 | 値（40h は 96h）。
+ *   - USB は TinyUSB の CDC アプリケーション。ディスクリプタは
+ *     彼のバイナリから抽出したバイト列そのまま
+ *     （usb_descriptors.c）。リングは送受信とも 256 バイト、
+ *     添字 uint8、格納時の占有チェック無し（彼の実装どおり）。
+ *   - ビルド形式は彼と同じ copy-to-RAM。
+ *
+ * 意図的な違いは、次の「安全な初期化」だけ:
+ *   - 起動直後（他の初期化より前）にロガーの enter_safe_state()
+ *     を実行し、/RD（GPIO24）・/WR（GPIO25）・/WAIT（GPIO28）を
+ *     SIO 出力 High に保持し続ける。GPIO24・25・28 は彼の初期化
+ *     と違い PIO 機能へ切り替えない（PIO の入力は機能選択に
+ *     よらずパッドから読める。ロガーが実証済み）。
+ *   - 彼の main は初期化で GPIO28・29 の値と方向を設定する
+ *     （set_pins/set_pindirs_with_mask）。この基板では GPIO28 =
+ *     /WAIT が値 0・方向=出力となり、/WAIT が Low に駆動されて
+ *     Z80 が止まる。ここでは GPIO29（/BUSDIR、値 1・方向=出力）
+ *     の分だけを再現し、GPIO28 には触らない。これも上の
+ *     安全初期化の一部である。
+ *
+ * なお、USB スタックの駆動は彼の割り込みハンドラ方式ではなく
+ * メインループ内の tud_task() で行う（MSX から見える振る舞い
+ * ＝ CDC のバイト列とリングの意味論は同じ）。Pico SDK は
+ * 2.3.1 を使用（彼は 2.2.0）。この2点はビルド環境の都合で
+ * 残る差異として明記する。
  *
  * プロトコル（ピーガー氏の i8251 readme および実装の解析どおり）:
  *   初期状態は無効。40h へ 69h を書くと有効、それ以外を書くと無効。
@@ -27,22 +56,19 @@
  *     TXEMPTY: MSX→PC リングが空
  *     RXRDY  : PC→MSX リングにデータあり
  *     TXRDY  : MSX→PC リングに空きあり（占有が 255 でない）
- *   リングはどちらも 256 バイト、添字は uint8（元の実装と同じ意味論）。
+ *   42h 読みには占有チェックが無く、読み添字は応答ワードを
+ *   作る時点で進む（彼の実装どおり）。
  *
- * バス応答は USB の接続状態に依存しない（元の実装と同じ）。
- *
- * 構成:
- *   core0: USB CDC ポンプ（PC <-> リング）
- *   core1: バス応答係（PIO イベント処理とステージングワードの維持）
- *   PIO0 SM1: 読み応答（i8251_rd_server）
- *   PIO1 SM0: 書き込みサンプラ（i8251_wr_sampler）
+ * バス応答は USB の接続状態に依存しない（彼の実装と同じ）。
  */
 
 #include <stdio.h>
+#include <string.h>
 #include "pico/stdlib.h"
 #include "hardware/pio.h"
-#include "hardware/pio_instructions.h"
-#include "pico/multicore.h"
+#include "hardware/vreg.h"
+#include "hardware/clocks.h"
+#include "tusb.h"
 
 #include "i8251_msxpi.pio.h"
 
@@ -58,31 +84,29 @@
 #define PIN_WAIT  28  // /WAIT
 #define PIN_BUSDIR 29 // /BUSDIR（読み応答 SM のサイドセットで駆動）
 
-#define PIO_RD pio0
-#define SM_RD  1
-#define PIO_WR pio1
-#define SM_WR  0
+#define PIO_BUS pio0
+#define SM_WR   0     /* 書き込みサンプラ（彼の SM0） */
+#define SM_RD   1     /* 読み応答（彼の SM1） */
 
-/* ===== リングバッファ（各 256 バイト、添字 uint8、SPSC） ===== */
-/* PC→MSX: 書き込みは core0（USB 受信）、読み（消費）は core1 */
-static uint8_t pc2msx_buf[256];
-static volatile uint8_t pc2msx_wr = 0;
-static volatile uint8_t pc2msx_rd = 0;
-/* MSX→PC: 書き込みは core1（42h 書き込みイベント）、読みは core0（USB 送信） */
-static uint8_t msx2pc_buf[256];
-static volatile uint8_t msx2pc_wr = 0;
-static volatile uint8_t msx2pc_rd = 0;
+/* 彼の SM 設定レジスタ値（バイナリから抽出） */
+#define HIS_PINCTRL_WR   0x00807410u  /* SM0: in_base=0, out_base=16 */
+#define HIS_PINCTRL_RD   0x40807410u  /* SM1: 同上 + sideset_base=29, count=2 */
+#define HIS_SHIFTCTRL    0x01890000u  /* autopush 24bit, out 右シフト */
 
-static inline uint8_t ring_occupancy(volatile uint8_t *wr, volatile uint8_t *rd) {
-    return (uint8_t)(*wr - *rd);
-}
+/* ===== リングバッファ（各 256 バイト、添字 uint8） =====
+ * 彼の実装と同じ意味論: 格納時に占有チェックをしない。 */
+static uint8_t pc2msx_buf[256];   /* PC→MSX */
+static uint8_t pc2msx_wr = 0;
+static uint8_t pc2msx_rd = 0;
+static uint8_t msx2pc_buf[256];   /* MSX→PC */
+static uint8_t msx2pc_wr = 0;
+static uint8_t msx2pc_rd = 0;
 
-/* 有効フラグ（core1 のみが書き換える） */
-static volatile bool dev_enabled = false;
+/* 有効フラグ */
+static bool dev_enabled = false;
 
-/* ロガーと同じ安全状態。main の最初に、stdio よりも sleep よりも前に呼ぶ。
- * /RD・/WR・/WAIT はこの後もずっとこの状態を保つ
- * （PIO 化するのは GPIO0-23 だけ。GPIO24-28 は SIO のまま）。 */
+/* ロガーと同じ安全状態。main の最初に、他の初期化よりも前に呼ぶ。
+ * /RD・/WR・/WAIT はこの後もずっとこの状態を保つ。 */
 void enter_safe_state(void) {
     /* /RD と /WR は OUT+High（MSXロゴ表示のために必須） */
     gpio_init(PIN_RD);    gpio_set_dir(PIN_RD,    GPIO_OUT); gpio_put(PIN_RD,    1);
@@ -92,184 +116,179 @@ void enter_safe_state(void) {
     /* その他の制御線は入力（Hi-Z） */
     gpio_init(PIN_IORQ);  gpio_set_dir(PIN_IORQ,  GPIO_IN);  gpio_disable_pulls(PIN_IORQ);
     gpio_init(PIN_SLTSL); gpio_set_dir(PIN_SLTSL, GPIO_IN);  gpio_disable_pulls(PIN_SLTSL);
-    /* /BUSDIR（GPIO29）はここでは触らない。pio_init_i8251() で読み応答
-     * SM のサイドセット出力にし、SM 有効化前に High へ初期化する。 */
+    /* /BUSDIR（GPIO29）はここでは触らない。pio_init_i8251() で
+     * 読み応答 SM の出力として初期化する。 */
 }
 
-/* 現在の状態からステージングワードを作る（core1 からのみ呼ぶ）。
- * 形式は i8251_rd_server のコメント参照:
- *   byte0=40h の値(96h), byte1=41h の値(状態), byte2=42h の値(先頭バイト),
- *   byte3=有効マーク(FFh)。無効時は 0。 */
-static uint32_t compute_staged_word(void) {
-    if (!dev_enabled) return 0u;
-
+/* 状態バイト（彼の実装の真理値計算どおり） */
+static uint8_t compute_status(void) {
     uint8_t status = 0x80;
-    if (ring_occupancy(&msx2pc_wr, &msx2pc_rd) == 0)   status |= 0x04; /* TXEMPTY */
-    if (ring_occupancy(&pc2msx_wr, &pc2msx_rd) != 0)   status |= 0x02; /* RXRDY */
-    if (ring_occupancy(&msx2pc_wr, &msx2pc_rd) != 255) status |= 0x01; /* TXRDY */
-
-    uint8_t data = pc2msx_buf[pc2msx_rd]; /* 先頭バイト（消費はしない） */
-
-    return 0x96u
-         | ((uint32_t)status << 8)
-         | ((uint32_t)data << 16)
-         | (0xFFu << 24);
+    if ((uint8_t)(msx2pc_wr - msx2pc_rd) == 0)   status |= 0x04; /* TXEMPTY */
+    if ((uint8_t)(pc2msx_wr - pc2msx_rd) != 0)   status |= 0x02; /* RXRDY */
+    if ((uint8_t)(msx2pc_wr - msx2pc_rd) != 255) status |= 0x01; /* TXRDY */
+    return status;
 }
 
 void pio_init_i8251(void) {
-    /* GPIO0-23（A0-A15, D0-D7）を PIO0 の入力として初期化し、方向は入力。
-     * GPIO24-26（/RD, /WR, /IORQ）は pio_gpio_init() しない
-     * （enter_safe_state() の設定を維持するため。ロガーと同じ）。
-     * 読み応答 SM の out pindirs が D0-D7 の方向だけを切り替える。 */
+    /* GPIO の機能選択: 彼の main は GPIO0-29 を全て PIO0 にする。
+     * ここでは安全初期化が担う GPIO24・25・28 を除いて PIO0 に
+     * する（PIO の入力は機能選択によらずパッドから読める）。 */
     for (int i = PIN_A0; i <= PIN_D7; i++) {
-        pio_gpio_init(PIO_RD, i);
-        pio_sm_set_consecutive_pindirs(PIO_RD, SM_RD, i, 1, false);
+        pio_gpio_init(PIO_BUS, i);
     }
+    pio_gpio_init(PIO_BUS, PIN_IORQ);
+    pio_gpio_init(PIO_BUS, PIN_SLTSL);
+    pio_gpio_init(PIO_BUS, PIN_BUSDIR);
 
-    /* 読み応答（PIO0 SM1） */
-    uint off_rd = pio_add_program(PIO_RD, &i8251_rd_server_program);
-    pio_sm_config c = i8251_rd_server_program_get_default_config(off_rd);
-    sm_config_set_in_pins(&c, PIN_A0);
-    sm_config_set_out_pins(&c, PIN_D0, 8);
-    sm_config_set_jmp_pin(&c, PIN_IORQ);
-    /* サイドセットは /BUSDIR（GPIO29）。count/opt は .pio の
-     * .side_set 1 opt から生成された既定設定に入っている。 */
-    sm_config_set_sideset_pins(&c, PIN_BUSDIR);
-    /* in: 左シフト、autopush 無効（手動 push） */
-    sm_config_set_in_shift(&c, false, false, 32);
-    /* out: 右シフト、autopull 無効、pull threshold=24（!osre で 43h を排除） */
-    sm_config_set_out_shift(&c, true, false, 24);
-    pio_sm_init(PIO_RD, SM_RD, off_rd, &c);
+    /* プログラム配置: サンプラを先に置いてオフセット 0、
+     * 読み応答を続けてオフセット 4 にする（彼の配置どおり。
+     * 読み応答側の絶対ジャンプ先 0 はサンプラ先頭を指す）。 */
+    uint off_wr = pio_add_program(PIO_BUS, &i8251_wr_sampler_program);
+    uint off_rd = pio_add_program(PIO_BUS, &i8251_rd_server_program);
 
-    /* /BUSDIR を PIO0 の出力にし、SM 有効化前に High へ初期化する。
-     * サイドセットのレジスタはリセット値 0（Low）なので、そのまま
-     * 有効化すると最初の読みサイクルが終わるまで Low のままになる。
-     * side 1 の nop を exec して High にしておく。
-     * 命令語の side ビットは delay/side フィールド（bit12-8）の上位
-     * 2 ビットで、opt 形式の side 1 は 0b11 << 11
-     * （ピーガー氏の i8251.uf2 の解放命令 0x7888 と同じ符号化）。 */
-    pio_gpio_init(PIO_RD, PIN_BUSDIR);
-    pio_sm_set_consecutive_pindirs(PIO_RD, SM_RD, PIN_BUSDIR, 1, true);
-    pio_sm_exec(PIO_RD, SM_RD, pio_encode_nop() | (0b11u << 11));
+    /* SM0（書き込みサンプラ）の設定を組み立てる。
+     * pinctrl / shiftctrl は彼のレジスタ値をそのまま使う。
+     * clkdiv は生成既定 = 1.0（彼の値 0x00010000 と同じ）。 */
+    pio_sm_config c_wr = i8251_wr_sampler_program_get_default_config(off_wr);
+    sm_config_set_jmp_pin(&c_wr, PIN_IORQ);
+    c_wr.pinctrl   = HIS_PINCTRL_WR;
+    c_wr.shiftctrl = HIS_SHIFTCTRL;
 
-    /* 書き込みサンプラ（PIO1 SM0）。GPIO の入力は全ペリフェラルへ
-     * 常時供給されるので、機能選択が PIO0 のピンも PIO1 から観測できる
-     * （ロガーが SIO 機能のピンを PIO から読めているのと同じ仕組み）。 */
-    uint off_wr = pio_add_program(PIO_WR, &i8251_wr_sampler_program);
-    c = i8251_wr_sampler_program_get_default_config(off_wr);
-    sm_config_set_in_pins(&c, PIN_A0);
-    sm_config_set_jmp_pin(&c, PIN_IORQ);
-    sm_config_set_in_shift(&c, false, false, 32);
-    pio_sm_init(PIO_WR, SM_WR, off_wr, &c);
+    /* SM1（読み応答）の設定。execctrl の SIDE_EN（side_set opt の
+     * 有効ビット）だけは彼の値に合わせて立てる
+     * （最終的な execctrl = 0x5A010200、彼の値と一致）。 */
+    pio_sm_config c_rd = i8251_rd_server_program_get_default_config(off_rd);
+    sm_config_set_jmp_pin(&c_rd, PIN_IORQ);
+    c_rd.execctrl |= PIO_SM0_EXECCTRL_SIDE_EN_BITS;
+    c_rd.pinctrl   = HIS_PINCTRL_RD;
+    c_rd.shiftctrl = HIS_SHIFTCTRL;
 
-    /* 初期ステージングワード（無効 = 0）を SM 起動前に投入しておく。
-     * 最初の pull noblock は必ずこれを拾う（FIFO が空でないため、
-     * 鏡像 X の初期値に依存しない）。 */
-    pio_sm_put(PIO_RD, SM_RD, 0u);
+    /* /BUSDIR（GPIO29）: 彼の main が pio_sm_init の前に行う
+     * set_pins_with_mask / set_pindirs_with_mask のうち、
+     * GPIO29 に対する分（値 1、方向 = 出力）だけを読み応答 SM で
+     * 再現する。サイドセットが BUSDIR を駆動するには方向が要る。
+     * GPIO28（/WAIT）は安全初期化が担うため、彼の mask から
+     * 外している。 */
+    pio_sm_set_pins_with_mask(PIO_BUS, SM_RD,
+                              1u << PIN_BUSDIR, 1u << PIN_BUSDIR);
+    pio_sm_set_pindirs_with_mask(PIO_BUS, SM_RD,
+                                 1u << PIN_BUSDIR, 1u << PIN_BUSDIR);
+
+    /* 彼の順序どおり、SM ごとに初期化して有効化する */
+    pio_sm_init(PIO_BUS, SM_WR, off_wr, &c_wr);
+    pio_sm_set_enabled(PIO_BUS, SM_WR, true);
+    pio_sm_init(PIO_BUS, SM_RD, off_rd, &c_rd);
+    pio_sm_set_enabled(PIO_BUS, SM_RD, true);
 
     /* 注意: オンボード LED（PICO_DEFAULT_LED_PIN = GPIO25）は
      * この基板では /WR そのものなので、LED としては一切使わない。 */
 }
 
-/* ===== core1: バス応答係 =====
- * PIO のイベントを処理し、状態が変わったら新しいステージングワードを
- * 読み応答 SM の TX FIFO へ置く。FIFO には最大 1 ワードだけ置く
- * （空のときだけ置く）ので、SM が次に拾うワードは常に最新の状態。 */
-void core1_responder(void) {
-    uint8_t last_pc2msx_wr = 0;
-    uint8_t last_msx2pc_rd = 0;
-    bool dirty = false;
-
-    while (1) {
-        /* 読み応答イベント: 値はポート番号 k（40h→0, 41h→1, 42h→2） */
-        while (!pio_sm_is_rx_fifo_empty(PIO_RD, SM_RD)) {
-            uint32_t ev = pio_sm_get(PIO_RD, SM_RD);
-            if (ev == 2) {
-                /* 42h が読まれた: 先頭バイトを消費する */
-                if (ring_occupancy(&pc2msx_wr, &pc2msx_rd) != 0) {
-                    pc2msx_rd++;
-                }
-            }
-            dirty = true;
-        }
-
-        /* 書き込みイベント: [15:0]=A0-A15, [23:16]=D0-D7 */
-        while (!pio_sm_is_rx_fifo_empty(PIO_WR, SM_WR)) {
-            uint32_t ev = pio_sm_get(PIO_WR, SM_WR);
-            uint8_t addr = (uint8_t)(ev & 0xFF);
-            uint8_t data = (uint8_t)((ev >> 16) & 0xFF);
-            if (addr == 0x40) {
-                dev_enabled = (data == 0x69);
-                dirty = true;
-            } else if (addr == 0x42 && dev_enabled) {
-                if (ring_occupancy(&msx2pc_wr, &msx2pc_rd) != 255) {
-                    msx2pc_buf[msx2pc_wr] = data;
-                    msx2pc_wr++;
-                }
-                dirty = true;
-            }
-            /* 41h への書き込みは無視（状態は変わらない） */
-        }
-
-        /* USB 側の動き（状態バイトに影響する添字の変化）を拾う */
-        if (pc2msx_wr != last_pc2msx_wr || msx2pc_rd != last_msx2pc_rd) {
-            last_pc2msx_wr = pc2msx_wr;
-            last_msx2pc_rd = msx2pc_rd;
-            dirty = true;
-        }
-
-        if (dirty && pio_sm_get_tx_fifo_level(PIO_RD, SM_RD) == 0) {
-            pio_sm_put(PIO_RD, SM_RD, compute_staged_word());
-            dirty = false;
-        }
-
-        tight_loop_contents();
+/* 書き込みサンプル（SM0 の RX FIFO）の処理。彼のループと同じ:
+ * [7:0]=A0-A7, [23:16]=D0-D7。 */
+static void process_write_sample(uint32_t s) {
+    uint8_t addr = (uint8_t)(s & 0xFF);
+    uint8_t data = (uint8_t)((s >> 16) & 0xFF);
+    if (addr == 0x40) {
+        dev_enabled = (data == 0x69);
+    } else if (addr == 0x42 && dev_enabled) {
+        /* 彼の実装には占有チェックが無い（満杯時は古いデータを上書き） */
+        msx2pc_buf[msx2pc_wr] = data;
+        msx2pc_wr++;
     }
+    /* 41h への書き込みは無視 */
+}
+
+/* 読みサンプル（SM1 の RX FIFO）1つにつき、応答ワードを
+ * ちょうど1つ SM1 の TX FIFO へ生書きする（彼のループと同じ）。
+ * 応答ワード形式: 応答する読みは 0xFFFFFF00 | 値
+ * （40h の値 0x96 は、彼のコードの (addr - 0xAA) の下位バイト）。
+ * 応答しない読み・無効時は 0。
+ * 42h 読みの消費（読み添字の前進）は応答ワードを作る時点で
+ * 行う（彼の実装どおり。占有チェックも無い）。 */
+static void answer_read_sample(uint32_t s) {
+    uint8_t addr = (uint8_t)(s & 0xFF);
+    uint32_t word = 0;
+    if (dev_enabled) {
+        if (addr == 0x40) {
+            word = 0xFFFFFF00u | 0x96u;
+        } else if (addr == 0x41) {
+            word = 0xFFFFFF00u | compute_status();
+        } else if (addr == 0x42) {
+            word = 0xFFFFFF00u | pc2msx_buf[pc2msx_rd];
+            pc2msx_rd++;
+        }
+    }
+    PIO_BUS->txf[SM_RD] = word;
+}
+
+/* USB CDC 受信分を PC→MSX リングへ移す（格納時の占有チェックは
+ * 彼の MSX→PC 側と同じく無し）。 */
+static void usb_rx_drain(void) {
+    uint8_t buf[64];
+    while (tud_cdc_n_available(0) > 0) {
+        uint32_t n = tud_cdc_n_read(0, buf, sizeof(buf));
+        for (uint32_t i = 0; i < n; i++) {
+            pc2msx_buf[pc2msx_wr] = buf[i];
+            pc2msx_wr++;
+        }
+    }
+}
+
+/* MSX→PC リングを USB CDC へ送る（書ける分だけ、非ブロッキング）。 */
+static void usb_tx_pump(void) {
+    if (!tud_cdc_n_connected(0)) {
+        return;
+    }
+    while ((uint8_t)(msx2pc_wr - msx2pc_rd) != 0) {
+        uint32_t avail = tud_cdc_n_write_available(0);
+        if (avail == 0) break;
+        uint32_t chunk = (msx2pc_wr >= msx2pc_rd)
+            ? (uint32_t)(msx2pc_wr - msx2pc_rd)
+            : (uint32_t)(256 - msx2pc_rd);
+        if (chunk > avail) chunk = avail;
+        uint32_t w = tud_cdc_n_write(0, &msx2pc_buf[msx2pc_rd], chunk);
+        if (w == 0) break;
+        msx2pc_rd = (uint8_t)(msx2pc_rd + w);
+    }
+    tud_cdc_n_write_flush(0);
 }
 
 /* ===== メイン ===== */
 int main(void) {
-    /* 安全状態を最初に作る（stdio 初期化や sleep より前） */
+    /* 安全初期化を最初に行う（これが彼の実装との意図的な違い） */
     enter_safe_state();
 
-    stdio_init_all();
+    /* ここから彼の起動手順: コア電圧 1.20V → 10ms →
+     * 250MHz の可否を確認し、失敗時は彼の文面を表示して、
+     * 成否によらず取得したパラメータで PLL を適用する
+     * （彼の main の命令順どおり。250MHz は厳密に達成できる
+     * ため、通常は確認が成功する）。 */
+    vreg_set_voltage(VREG_VOLTAGE_1_20);
+    sleep_ms(10);
+    uint vco_freq, postdiv1, postdiv2;
+    if (!check_sys_clock_khz(250000, &vco_freq, &postdiv1, &postdiv2)) {
+        printf("System clock of %u kHz cannot be exactly achieved\n", 250000);
+    }
+    set_sys_clock_pll(vco_freq, postdiv1, postdiv2);
 
     pio_init_i8251();
 
-    multicore_launch_core1(core1_responder);
+    tusb_init();
 
-    pio_sm_set_enabled(PIO_WR, SM_WR, true);
-    pio_sm_set_enabled(PIO_RD, SM_RD, true);
-
-    /* core0: USB CDC ポンプ */
-    uint8_t txbuf[64];
+    /* 彼のポーリングループ: 書き込みサンプルを処理し、
+     * 読みサンプルに応答する。USB の処理（tud_task と
+     * リングの出し入れ）も同じループで回す。 */
     while (1) {
-        /* PC → MSX リング */
-        int ch;
-        uint32_t n_rx = 0;
-        while (n_rx < 64 && (ch = getchar_timeout_us(0)) >= 0) {
-            if (ring_occupancy(&pc2msx_wr, &pc2msx_rd) != 255) {
-                pc2msx_buf[pc2msx_wr] = (uint8_t)ch;
-                pc2msx_wr++;
-            }
-            /* 満杯時は捨てる（CDC 側へフロー制御を返す手段が無いため） */
-            n_rx++;
+        if (!pio_sm_is_rx_fifo_empty(PIO_BUS, SM_WR)) {
+            process_write_sample(pio_sm_get(PIO_BUS, SM_WR));
         }
-
-        /* MSX → PC リング */
-        uint32_t n = 0;
-        while (ring_occupancy(&msx2pc_wr, &msx2pc_rd) != 0 && n < sizeof(txbuf)) {
-            txbuf[n++] = msx2pc_buf[msx2pc_rd];
-            msx2pc_rd++;
+        if (!pio_sm_is_rx_fifo_empty(PIO_BUS, SM_RD)) {
+            answer_read_sample(pio_sm_get(PIO_BUS, SM_RD));
         }
-        if (n > 0 && stdio_usb_connected()) {
-            fwrite(txbuf, 1, n, stdout);
-            fflush(stdout);
-        }
-        /* 未接続時もリングは読み捨てて滞留させない（ロガーと同じ方針）。
-         * バスへの応答自体は USB の接続状態に依存しない。 */
-
-        tight_loop_contents();
+        tud_task();
+        usb_rx_drain();
+        usb_tx_pump();
     }
 
     return 0;
