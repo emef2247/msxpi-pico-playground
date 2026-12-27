@@ -141,10 +141,12 @@ void enter_safe_state(void) {
  *   - SM を2つ使う（vsif_relay 本体 + oe_gate）。oe_gate は
  *     データバスの OE だけを担う補助 SM。
  *   - SM の有効化はここでは行わない。事前配置ワードの初期投入と
- *     core1 の起動が済んでから main() が有効化する（最初の読みから
- *     事前配置ワードで応答するため）。oe_gate はさらに遅く、
- *     デバイス選択（40h への 52h 書き込み）が来るまで core1 が
- *     有効化しない（未選択の間はバスを一切駆動しない）。 */
+ *     core1 の起動が済んでから main() が両 SM を有効化する
+ *     （最初の読みから事前配置ワードで応答するため）。
+ *     oe_gate も選択を待たずバス応答の開始と同時に有効化する:
+ *     ポート 40h の ID 応答は選択状態に依存しない基本応答であり、
+ *     未選択でも 40h-43h と確定した読みには事前配置ワードで
+ *     応答する（選択が制御するのは ack の受理と状態 bit2 だけ）。 */
 PIO  relay_pio = pio0;
 uint relay_sm  = 0;
 uint oe_sm     = 1;
@@ -194,10 +196,13 @@ void pio_init_relay(void) {
  * 役割は2つだけ。読みサイクルの応答そのものは PIO が事前配置ワードで
  * 行うので、ここは読み経路には入らない。
  *   1. PIO から書き込みイベントを受け、40h への選択書き込み
- *      （有効化/無効化と oe_gate SM の有効化/無効化）と、
+ *      （転送経路の有効化/無効化。効くのは 43h への ack の受理と
+ *        状態 bit2 だけで、バス駆動の可否は選択に依存しない）と、
  *      43h への ack 書き込み（FIFO 先頭の1件を確定させる）を処理する。
  *   2. 事前配置ワード（40h-43h の読み値4バイト）を組み立てて、
- *      変化したら PIO の TX FIFO へ投入する。FIFO 先頭の件は
+ *      変化したら PIO の TX FIFO へ投入する。40h のバイトは
+ *      ID (52h) の定数で、選択状態・USB・FIFO のいずれにも
+ *      依存しない（デバイス存在の基本応答）。FIFO 先頭の件は
  *      release_us が到来するまで「データあり」を立てない
  *      （時刻の管理はここで行い、Z80 側はポーリングするだけ）。
  * ack の直後は、先に「データなし」のワード（ギャップ）を必ず1回
@@ -206,9 +211,8 @@ void pio_init_relay(void) {
  * 二重配送が起きない。 */
 static void core1_bus_tender(void) {
     bool     relay_enabled = false;
-    bool     oe_on = false;
     bool     gap_pending = false;   /* 次に投入するワードは ready=0 のギャップ */
-    uint32_t last_word = 0;         /* 初期投入した 0 と同じ */
+    uint32_t last_word = RELAY_ID;  /* 初期投入した ID のみのワードと同じ */
 
     while (1) {
         /* 書き込みイベントを全て処理する */
@@ -236,7 +240,7 @@ static void core1_bus_tender(void) {
         bool has = fifo_head(&head);
         bool ready = relay_enabled && has && time_due(head.release_us) && !gap_pending;
         uint32_t n = fifo_count();
-        uint8_t b_id   = relay_enabled ? RELAY_ID : 0x00;
+        uint8_t b_id   = RELAY_ID;  /* 定数: 選択状態に依存しない基本応答 */
         uint8_t b_stat = relay_enabled
             ? (uint8_t)((ready ? 0x01 : 0x00) |
                         (n >= FIFO_ENTRIES / 2 ? 0x02 : 0x00) | 0x04)
@@ -251,15 +255,6 @@ static void core1_bus_tender(void) {
             pio_sm_put(relay_pio, relay_sm, word);
             last_word = word;
             gap_pending = false;    /* ギャップでも通常ワードでも、投入できたら次へ */
-        }
-
-        /* oe_gate の有効化はワード投入の後（選択直後の ID 読みが
-         * 新しいワードで応答されるように）。無効化も同じ順序でよい:
-         * 切り替えの契機は書き込みサイクルであり、その間 oe_gate が
-         * 読み応答中であることはない（バスサイクルは直列に進む）。 */
-        if (relay_enabled != oe_on) {
-            pio_sm_set_enabled(relay_pio, oe_sm, relay_enabled);
-            oe_on = relay_enabled;
         }
 
         tight_loop_contents();
@@ -343,24 +338,37 @@ static void core0_ingress(void) {
     }
 }
 
-/* ===== メイン ===== */
+/* ===== メイン =====
+ * 初期化の順序はロガーと意図的に違う。ロガーは stdio 初期化と
+ * sleep_ms(250) の後にバス側を立ち上げるが、本機はバス応答を
+ * 最優先で立ち上げる: MSX の BIOS は電源投入後すぐにカートリッジの
+ * INIT を呼ぶので、バス側が応答できるようになるまでの時間が
+ * そのまま ID ハンドシェイクの成否を決める。USB (stdio) の
+ * 初期化はバス応答の後でよい（列挙が遅れても core0 の取り込みが
+ * 少し遅れるだけ）。 */
 int main(void) {
-    stdio_init_all();
-    sleep_ms(250);
     enter_safe_state();
 
     pio_init_relay();
 
     /* 事前配置の初期投入（SM 有効化の前に済ませる）:
-     * oe_gate には OE パターン、本体には「未選択」を表す 0 を入れる */
+     * oe_gate には OE パターン、本体には ID のみのワードを入れる。
+     * これで SM を有効化した瞬間から、40h の読みには 52h で
+     * 応答できる（選択も core1 の組み立ても待たない）。 */
     pio_sm_put_blocking(relay_pio, oe_sm, OE_PATTERN);
-    pio_sm_put_blocking(relay_pio, relay_sm, 0u);
+    pio_sm_put_blocking(relay_pio, relay_sm, (uint32_t)RELAY_ID);
 
     /* core1 をバス係として起動 */
     multicore_launch_core1(core1_bus_tender);
 
-    /* 本体 SM だけ有効化する。oe_gate はデバイス選択時に core1 が有効化する */
+    /* 両 SM を有効化する。oe_gate を先に有効化しておくと、
+     * 本体が最初の読みで立てた IRQ を oe_gate 側の
+     * 「古い合図のクリア」に食われずに済む。 */
+    pio_sm_set_enabled(relay_pio, oe_sm, true);
     pio_sm_set_enabled(relay_pio, relay_sm, true);
+
+    /* バス応答が立ち上がってから USB を初期化する */
+    stdio_init_all();
 
     core0_ingress();
     return 0;
