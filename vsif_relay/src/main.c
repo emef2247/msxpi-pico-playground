@@ -171,7 +171,9 @@ static void core1_responder(void) {
         }
         if (!is_read) continue;                 /* 念のため（通常は来ない） */
 
-        /* ここに来た読みは 40h-43h 宛で、PIO が /WAIT を保持中 */
+        /* ここに来た読みは PIO の粗い判定（40h-7Fh）を通過したもので、
+         * PIO が /WAIT を保持中。40h-43h 以外は駆動せずに解放する
+         * （実デバイスがいるポートでは、そのデバイスの値を Z80 が読む）。 */
         bool    drive = false;
         bool    pop_after = false;
         uint8_t byte = 0;

@@ -2,7 +2,7 @@
 ;
 ; ロガー（msx_bus_logger.pio）との違い:
 ;   ロガーは /WR の立下がりでサンプリングして送るだけ（観測側）。
-;   本プログラムは「応答側」で、自ポート（40h-43h）宛の読みサイクルでは
+;   本プログラムは「応答側」で、自ポート近傍の読みサイクルでは
 ;   /WAIT をアサートして Z80 を止め、CPU 側（core1）がデータバスに値を
 ;   出すまで解放しない。
 ;
@@ -22,12 +22,20 @@
 ;   [27]    = /SLTSL  (GPIO27)
 ;   [28]    = /WAIT   (GPIO28)
 ;
+; アドレス判定の分担:
+;   PIO は命令数（32命令）の制約が厳しいため、A7=0 かつ A6=1
+;   （40h-7Fh）という粗い判定だけを行う。40h-43h かどうかの確定と
+;   値の決定は CPU 側（core1）が行い、対象外なら駆動せずに解放する
+;   （その間サイクルが少し伸びるだけで、読み値の正しさには影響しない）。
+;   ビット判定は out で1ビットずつ取り出して jmp !x / !y で見る
+;   （out 直後の対象ビットのゼロ/非ゼロで分岐する定石の形）。
+;
 ; 処理の流れ:
-;   読みサイクル: /WAIT をアサートしながらサンプリング → アドレス下位が
-;     40h-43h なら CPU へ渡し「解放トークン」(pull) を待つ。
-;     範囲外なら /WAIT をすぐ外す。
-;   書き込みサイクル: サンプリングして CPU へ渡すだけ（/WAIT はかけない）。
-;     アドレスの振り分けは CPU 側で行う。
+;   読みサイクル: /WAIT をアサートしながらサンプリング → 粗い範囲内なら
+;     CPU へ渡し「解放トークン」(pull) を待つ。範囲外なら /WAIT をすぐ外す。
+;   書き込みサイクル: サンプリングして CPU へ渡すだけ（/WAIT はかけない。
+;     振り分けは CPU 側。40h への選択書き込みの反映は次の読みまでに
+;     間に合えばよい）。
 
 .program vsif_relay
 .side_set 1 opt
@@ -41,27 +49,22 @@ start:
 
 ; ---- 読みサイクル ----
     in   pins, 32       side 0      ; /WAIT をアサートしながら一括サンプリング
-    mov  x, isr                     ; サンプルを X に退避（push 用）
-    mov  osr, isr                   ; 判定用に OSR へも入れる（下位から out する）
-    out  y, 1                       ; A0 を捨てる
-    out  y, 1                       ; A1 を捨てる
-    out  y, 1                       ; A2 = 0 のはず
-    jmp  y, not_ours
-    out  y, 1                       ; A3 = 0 のはず
-    jmp  y, not_ours
-    out  y, 1                       ; A4 = 0 のはず
-    jmp  y, not_ours
-    out  y, 1                       ; A5 = 0 のはず
-    jmp  y, not_ours
-    out  y, 1                       ; A6 = 1 のはず
-    jmp  !y, not_ours
-    out  y, 1                       ; A7 = 0 のはず
-    jmp  y, not_ours
-    ; 自ポート宛（40h-43h）: CPU へ渡して解放を待つ
-    mov  isr, x                     ; サンプルを ISR に戻す
-    push block                      ; CPU 側へ渡す
+    mov  osr, isr                   ; 判定用に OSR へ入れる（下位ビットから out される）
+    out  null, 1                    ; A0 を捨てる
+    out  null, 1                    ; A1 を捨てる
+    out  null, 1                    ; A2 を捨てる
+    out  null, 1                    ; A3 を捨てる
+    out  null, 1                    ; A4 を捨てる
+    out  null, 1                    ; A5 を捨てる
+    out  y, 1                       ; A6: 1 のはず（40h-7Fh）
+    jmp  !y, release                ; A6=0 → 対象外
+    out  x, 1                       ; A7: 0 のはず
+    jmp  !x, ours                   ; A7=0 → 対象範囲
+    jmp  release                    ; A7=1 → 対象外
+ours:
+    push block                      ; CPU 側へ渡す（ISR のサンプルはそのまま残っている）
     pull block                      ; CPU の「解放トークン」を待つ（この間 /WAIT は保持）
-not_ours:
+release:
     nop                 side 1      ; /WAIT を解放
     wait 1 gpio 24                  ; /RD が High に戻るまで待つ
     wait 1 gpio 26                  ; /IORQ が High に戻るまで待つ
