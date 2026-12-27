@@ -9,7 +9,7 @@
 ;   GPIO26    : /IORQ
 ;   GPIO27    : /SLTSL（不使用）
 ;   GPIO28    : /WAIT（PIO では触らない。C 側が SIO 出力 High に保持し続ける）
-;   GPIO29    : BUSDIR（触らない。サイドセットも使わない）
+;   GPIO29    : /BUSDIR（読み応答のサイドセットで駆動する。下記）
 ;
 ; 配置: 読み応答は PIO0 の SM1、書き込みサンプラは PIO1 の SM0。
 ; PIO の命令メモリはブロック毎に 32 語しかないため、2 つのプログラムは
@@ -23,7 +23,20 @@
 ;   読み応答（PIO0 SM1）        : in_base=GPIO0, out_base=GPIO16,
 ;                            jmp_pin=GPIO26(/IORQ), in_shift=左,
 ;                            out_shift=右, autopull/autopush 無効,
-;                            pull threshold=24（!osre 判定用、下記）
+;                            pull threshold=24（!osre 判定用、下記）、
+;                            sideset=GPIO29(/BUSDIR)
+;
+; /BUSDIR について（2026-12-28 追加）:
+;   MSX の仕様では、カートリッジがデータを送る間 /BUSDIR を Low にし、
+;   本体（および拡張スロット）のデータバスバッファの向きを
+;   カートリッジ→CPU に切り替える（MSX Technical Data Book 1.5.2）。
+;   ロガーは観測だけなので不要だったが、データバスを駆動する本
+;   ファームウェアでは必須の信号である。ピーガー氏の i8251.uf2 も
+;   読み応答 SM のサイドセット（.side_set 1 opt 形式）で、駆動開始の
+;   命令に side 0、解放の命令に side 1 を付けている（バイナリの
+;   命令語 0x7088 / 0x7888 で確認）。ここでも同じ形にする:
+;   データバスを駆動している間だけ /BUSDIR=Low、それ以外は High。
+;   SM 有効化前に C 側が side 1 の命令を exec して High に初期化する。
 
 ; ===== 書き込みサンプラ（PIO1 SM0） =====
 ; I/O 書き込みサイクルを検出し、(アドレス, データ) を CPU へ送る。
@@ -72,6 +85,7 @@ wait_wr_hi:
 ; CPU は k=2 を受けたら PC→MSX リングの読み添字を 1 つ進め、
 ; 状態が変われば新しいステージングワードを置く。
 .program i8251_rd_server
+.side_set 1 opt
 .wrap_target
 wait_rd:
     wait 0 gpio 24          ; /RD が Low になるまで待つ
@@ -107,11 +121,13 @@ b_have:
 b_drive:
     out pins, 8             ; 値バイトを D0-D7 の出力ラッチへ
     mov osr, !null
-    out pindirs, 8          ; pindirs = FFh → 駆動開始（値は確定済み）
+    out pindirs, 8 side 0   ; pindirs = FFh → 駆動開始（値は確定済み）。
+                            ; 同時に /BUSDIR=Low（バッファをカートリッジ→CPU へ）
     push noblock            ; CPU へ応答イベント（ISR = k）を送る
 cyc_end:
     wait 1 gpio 24          ; /RD が High に戻るまで待つ
     mov osr, null
-    out pindirs, 8          ; pindirs = 0 → バスを解放する
+    out pindirs, 8 side 1   ; pindirs = 0 → バスを解放し、/BUSDIR=High に戻す。
+                            ; 応答しないサイクルでもここを通るので High が保たれる
     mov x, y                ; X = ステージングワードの鏡像を復元（次回 pull 用）
 .wrap

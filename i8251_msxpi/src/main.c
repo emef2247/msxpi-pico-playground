@@ -10,7 +10,14 @@
  * 起動しなかった原因は、/RD・/WR・/WAIT を一度も駆動せず入力＋
  * プルダウンのままにしていたこと（リバースエンジニアリングで確認）。
  * 本ファームウェアではロガーと同じく、この 3 本を最初に SIO 出力 High
- * にし、そのまま保持し続ける。BUSDIR（GPIO29）には一切触らない。
+ * にし、そのまま保持し続ける。
+ *
+ * /BUSDIR（GPIO29）はロガーと違い駆動する。MSX の仕様では、
+ * カートリッジがデータを送る間 /BUSDIR を Low にして本体（および
+ * 拡張スロット）のデータバスバッファの向きを切り替える必要がある
+ * （観測だけのロガーには不要だった）。読み応答 SM のサイドセットで、
+ * データバスを駆動している間だけ Low、それ以外は High にする。
+ * ピーガー氏の i8251.uf2 も同じサイドセットの形である。
  *
  * プロトコル（ピーガー氏の i8251 readme および実装の解析どおり）:
  *   初期状態は無効。40h へ 69h を書くと有効、それ以外を書くと無効。
@@ -34,6 +41,7 @@
 #include <stdio.h>
 #include "pico/stdlib.h"
 #include "hardware/pio.h"
+#include "hardware/pio_instructions.h"
 #include "pico/multicore.h"
 
 #include "i8251_msxpi.pio.h"
@@ -48,6 +56,7 @@
 #define PIN_IORQ  26  // /IORQ
 #define PIN_SLTSL 27  // /SLTSL
 #define PIN_WAIT  28  // /WAIT
+#define PIN_BUSDIR 29 // /BUSDIR（読み応答 SM のサイドセットで駆動）
 
 #define PIO_RD pio0
 #define SM_RD  1
@@ -83,7 +92,8 @@ void enter_safe_state(void) {
     /* その他の制御線は入力（Hi-Z） */
     gpio_init(PIN_IORQ);  gpio_set_dir(PIN_IORQ,  GPIO_IN);  gpio_disable_pulls(PIN_IORQ);
     gpio_init(PIN_SLTSL); gpio_set_dir(PIN_SLTSL, GPIO_IN);  gpio_disable_pulls(PIN_SLTSL);
-    /* BUSDIR（GPIO29）は触らない */
+    /* /BUSDIR（GPIO29）はここでは触らない。pio_init_i8251() で読み応答
+     * SM のサイドセット出力にし、SM 有効化前に High へ初期化する。 */
 }
 
 /* 現在の状態からステージングワードを作る（core1 からのみ呼ぶ）。
@@ -122,11 +132,25 @@ void pio_init_i8251(void) {
     sm_config_set_in_pins(&c, PIN_A0);
     sm_config_set_out_pins(&c, PIN_D0, 8);
     sm_config_set_jmp_pin(&c, PIN_IORQ);
+    /* サイドセットは /BUSDIR（GPIO29）。count/opt は .pio の
+     * .side_set 1 opt から生成された既定設定に入っている。 */
+    sm_config_set_sideset_pins(&c, PIN_BUSDIR);
     /* in: 左シフト、autopush 無効（手動 push） */
     sm_config_set_in_shift(&c, false, false, 32);
     /* out: 右シフト、autopull 無効、pull threshold=24（!osre で 43h を排除） */
     sm_config_set_out_shift(&c, true, false, 24);
     pio_sm_init(PIO_RD, SM_RD, off_rd, &c);
+
+    /* /BUSDIR を PIO0 の出力にし、SM 有効化前に High へ初期化する。
+     * サイドセットのレジスタはリセット値 0（Low）なので、そのまま
+     * 有効化すると最初の読みサイクルが終わるまで Low のままになる。
+     * side 1 の nop を exec して High にしておく。
+     * 命令語の side ビットは delay/side フィールド（bit12-8）の上位
+     * 2 ビットで、opt 形式の side 1 は 0b11 << 11
+     * （ピーガー氏の i8251.uf2 の解放命令 0x7888 と同じ符号化）。 */
+    pio_gpio_init(PIO_RD, PIN_BUSDIR);
+    pio_sm_set_consecutive_pindirs(PIO_RD, SM_RD, PIN_BUSDIR, 1, true);
+    pio_sm_exec(PIO_RD, SM_RD, pio_encode_nop() | (0b11u << 11));
 
     /* 書き込みサンプラ（PIO1 SM0）。GPIO の入力は全ペリフェラルへ
      * 常時供給されるので、機能選択が PIO0 のピンも PIO1 から観測できる
