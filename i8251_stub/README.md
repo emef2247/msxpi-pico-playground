@@ -64,6 +64,19 @@ V キー版（`i8251_stub_vkey.rom`）は、INIT の先頭に VGM_mpi_VKey.rom �
 入れたときだけ上記を実行します。押していなければ何も表示せずに
 即座に戻り、MSX は通常起動します。
 
+## 動画診断版（diag）
+
+`i8251_stub_diag.rom` / `i8251_stub_diag_vkey.rom` は動画診断版です。
+通信の並びを動画で読み取るためのもので、通常のスタブとの違いは
+次の 2 点だけです（ポートアクセスの並び・リトライ回数 256 回は同一）。
+
+- INIT の最初（どのポートにも触れる前）に画面を初期化し、
+  `STUB START` と表示する。相手のファームウェアが本体の起動を
+  止めてしまう場合でも、どこまで進んだかが動画のフレームで分かる。
+  V キー版では V キーの確認を通過した直後に出る
+- 打ち切り時は `LAST=xx`（最後に読んだ値）を `MSXpi not found!`
+  の行と併せて表示する
+
 ## PC 側からのテスト方法
 
 1. MSXpi に `i8251.uf2` を書き込み、MSX に差す。PC とは
@@ -111,5 +124,6 @@ OUT A1=B8
 make
 ```
 
-sdasz80 / sdldz80（SDCC）と python3 が必要です。`i8251_stub.rom` と
-`i8251_stub_vkey.rom`（各 16,384 バイト）ができます。
+sdasz80 / sdldz80（SDCC）と python3 が必要です。`i8251_stub.rom`、
+`i8251_stub_vkey.rom`、`i8251_stub_diag.rom`、
+`i8251_stub_diag_vkey.rom`（各 16,384 バイト）ができます。
