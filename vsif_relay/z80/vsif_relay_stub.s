@@ -1,11 +1,14 @@
-; vsif_relay_stub.s - vsif_relay ステージ1用 Z80 駐車ループドライバ
+; vsif_relay_stub.s - vsif_relay ステージ1用 Z80 転送ループドライバ
 ;
 ; 16KB ROM (4000h-7FFFh) としてビルドする。
 ; INIT の動き:
 ;   1. ポート40h に ID (52h) を書いて MSXpi (vsif_relay) を有効化する
-;   2. 40h を読み戻し、52h でなければ（相手がいない）"MSXpi not found!"
-;      を表示して戻る。本体は通常起動を続ける
-;   3. 一致したら起動メッセージを表示して駐車ループに入る
+;   2. 40h を読み戻し、52h になるまで少しの間リトライする
+;      （有効化の反映は MSXpi 側の処理待ちなので、即座に1回読むだけでは
+;        間に合わないことがある。52h が返らなければ相手がいない）
+;   3. 一致しなければ "MSXpi not found!" を表示して戻る。
+;      本体は通常起動を続ける
+;   4. 一致したら起動メッセージを表示して転送ループに入る
 ;      （戻らない。止めるには電源を切る）
 ;
 ; 画面表示は MAmidiMEmo のドライバ ROM と同じ流儀で、BIOS の INITXT
@@ -13,11 +16,14 @@
 ; 横幅は LINL40 (F3AEh) に 40 を入れてから INITXT を呼ぶ
 ; （URL の行が 39 文字あるため）。
 ;
-; 駐車ループは DESIGN.md のとおり:
-;   IN A,(41h) で FIFO 先頭の宛先ポート番号を受ける
-;     （FIFO が空なら MSXpi が /WAIT をかけ、Z80 はこの IN の中で止まる）
-;   IN A,(42h) でデータを受ける（この読みで FIFO が1件進む）
+; 転送ループは DESIGN.md のとおり（/WAIT は使わずポーリングで同調する）:
+;   IN A,(41h) の bit0（データあり）が立つまで回す
+;   IN A,(42h) で宛先ポート番号を受ける
+;   IN A,(43h) でデータを受ける
 ;   OUT (C),A で実チップへ書く
+;   OUT (43h),A で MSXpi へ消費確定（ack）を返す
+;   IN A,(41h) の bit0 が落ちるまで待ってから次へ
+;     （ready の立ち下がりを見て初めて、次の ready を新しい件と信じる）
 ;
 ; ビルド: このディレクトリで make（sdasz80 + sdldz80 + ihx2bin.py）
 ;   → vsif_relay_stub.rom (16KB)
@@ -37,17 +43,32 @@ init:
         di
         ld      a, #0x52
         out     (#0x40), a      ; デバイス選択（ID = 52h）
+        ld      c, #200         ; ID 読み直しのリトライ回数
+idchk:
         in      a, (#0x40)      ; ID 読み戻し
         cp      #0x52
-        jr      nz, notfound
+        jr      z, found
+        dec     c
+        jr      nz, idchk
+        jr      notfound
+found:
+        ld      b, #0           ; OUT (C),A の上位アドレス（B）を 0 に固定
         call    scrinit
         ld      hl, #msgboot
         call    print
 loop:
-        in      a, (#0x41)      ; 宛先ポート番号（空なら /WAIT で駐車）
+        in      a, (#0x41)      ; 状態: bit0 = データあり
+        and     #0x01
+        jr      z, loop
+        in      a, (#0x42)      ; 宛先ポート番号
         ld      c, a
-        in      a, (#0x42)      ; データ（1件確定）
+        in      a, (#0x43)      ; データ
         out     (c), a          ; 実チップへの書き込み
+        out     (#0x43), a      ; 消費確定（ack）
+loop2:
+        in      a, (#0x41)      ; ready が落ちるまで待つ
+        and     #0x01
+        jr      nz, loop2
         jr      loop
 notfound:
         call    scrinit

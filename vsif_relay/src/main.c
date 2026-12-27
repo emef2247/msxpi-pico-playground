@@ -4,27 +4,52 @@
 #include "hardware/sync.h"
 #include "hardware/timer.h"
 #include "hardware/pio.h"
-#include "pico/multicore.h"
+#include "pico/multicore.h"   /* multicore_launch_core1() に必要 */
 
 #include "vsif_relay.pio.h"
 
 /* ピン配置 : msx_bus_logger と同じ（MSXpi 互換ハード）
  * https://github.com/piigaa-densetu-two-dai/MSXpi/blob/main/MSX%CF%80.pdf */
+
 #define PIN_A0    0
+#define PIN_A1    1
+#define PIN_A2    2
+#define PIN_A3    3
+#define PIN_A4    4
+#define PIN_A5    5
+#define PIN_A6    6
+#define PIN_A7    7
+#define PIN_A8    8
+#define PIN_A9    9
+#define PIN_A10  10
+#define PIN_A11  11
+#define PIN_A12  12
+#define PIN_A13  13
+#define PIN_A14  14
+#define PIN_A15  15
+
 #define PIN_D0   16
+#define PIN_D1   17
+#define PIN_D2   18
+#define PIN_D3   19
+#define PIN_D4   20
+#define PIN_D5   21
+#define PIN_D6   22
 #define PIN_D7   23
+
 #define PIN_RD    24  // /RD
 #define PIN_WR    25  // /WR
 #define PIN_IORQ  26  // /IORQ
 #define PIN_SLTSL 27  // /SLTSL
 #define PIN_WAIT  28  // /WAIT
+#define PIN_BUSDIR 29 // BUSDIR（未使用）
 
 /* ===== プロトコル定数（DESIGN.md 参照）===== */
 #define RELAY_ID        0x52    /* 'R': ポート40h の選択 ID */
 #define PORT_ID         0x40
-#define PORT_TGT        0x41
-#define PORT_DAT        0x42
-#define PORT_STAT       0x43
+#define PORT_STAT       0x41
+#define PORT_TGT        0x42
+#define PORT_DAT        0x43
 
 #define PSG_PORT_ADDR   0xA0
 #define PSG_PORT_DATA   0xA1
@@ -34,6 +59,10 @@
 #define REC_PSG_WRITE   0x11
 #define REC_WAIT        0x20
 #define REC_END         0xFF
+
+/* oe_gate SM の OSR に保持させるパターン
+ * （下位バイト 0FFh = 出力にする、第2バイト 00h = 入力へ戻す） */
+#define OE_PATTERN      0x000000FFu
 
 /* ===== FIFO（core0 が入れ、core1 が出す）===== */
 #define FIFO_ENTRIES 2048
@@ -89,153 +118,151 @@ static bool time_due(uint32_t release_us) {
     return (int32_t)(time_us_32() - release_us) >= 0;
 }
 
-/* ===== バス初期状態（msx_bus_logger の enter_safe_state と同じ考え方）===== */
-static void enter_safe_state(void) {
+/* ===== バス初期状態（msx_bus_logger の enter_safe_state と同一）=====
+ * /WAIT はここで OUT+High（解放）に固定したまま、PIO には渡さない。
+ * ロガーと同じく、本ファームウェアは /WAIT を一切駆動しない。 */
+void enter_safe_state(void) {
+    /* /RD と /WR は OUT+High（MSXロゴ表示のために必須） */
     gpio_init(PIN_RD);    gpio_set_dir(PIN_RD,    GPIO_OUT); gpio_put(PIN_RD,    1);
     gpio_init(PIN_WR);    gpio_set_dir(PIN_WR,    GPIO_OUT); gpio_put(PIN_WR,    1);
+    /* /WAIT は OUT+High+プルアップ */
     gpio_init(PIN_WAIT);  gpio_set_dir(PIN_WAIT,  GPIO_OUT); gpio_pull_up(PIN_WAIT); gpio_put(PIN_WAIT, 1);
+    /* その他の制御線は入力（Hi-Z） */
     gpio_init(PIN_IORQ);  gpio_set_dir(PIN_IORQ,  GPIO_IN);  gpio_disable_pulls(PIN_IORQ);
     gpio_init(PIN_SLTSL); gpio_set_dir(PIN_SLTSL, GPIO_IN);  gpio_disable_pulls(PIN_SLTSL);
-    /* データバスは通常は入力（ハイインピーダンス）。アドレスバスも入力 */
-    for (int i = PIN_A0; i <= 15; i++) { gpio_init(i); gpio_set_dir(i, GPIO_IN); gpio_disable_pulls(i); }
-    for (int i = PIN_D0; i <= PIN_D7; i++) { gpio_init(i); gpio_set_dir(i, GPIO_IN); gpio_disable_pulls(i); }
 }
 
-/* ===== データバス駆動（core1 専用）===== */
-#define DATA_BUS_MASK (0xFFu << PIN_D0)
+/* ===== PIO 初期化 =====
+ * GPIO の初期化の型はロガーの pio_init_logger と同じ:
+ *   GPIO0-23（A0-A15, D0-D7）だけ pio_gpio_init して入力にし、
+ *   GPIO24-28（/RD, /WR, /IORQ, /SLTSL, /WAIT）は pio_gpio_init しない
+ *   （enter_safe_state の設定を維持し、PIO はパッド入力として読む）。
+ * ロガーとの差分:
+ *   - SM を2つ使う（vsif_relay 本体 + oe_gate）。oe_gate は
+ *     データバスの OE だけを担う補助 SM。
+ *   - SM の有効化はここでは行わない。事前配置ワードの初期投入と
+ *     core1 の起動が済んでから main() が有効化する（最初の読みから
+ *     事前配置ワードで応答するため）。oe_gate はさらに遅く、
+ *     デバイス選択（40h への 52h 書き込み）が来るまで core1 が
+ *     有効化しない（未選択の間はバスを一切駆動しない）。 */
+PIO  relay_pio = pio0;
+uint relay_sm  = 0;
+uint oe_sm     = 1;
 
-static inline void bus_drive(uint8_t v) {
-    gpio_put_masked(DATA_BUS_MASK, ((uint32_t)v) << PIN_D0);
-    gpio_set_dir_masked(DATA_BUS_MASK, DATA_BUS_MASK);
-}
-
-static inline void bus_release(void) {
-    gpio_set_dir_masked(DATA_BUS_MASK, 0);
-}
-
-/* ===== PIO 初期化 ===== */
-static PIO  relay_pio = pio0;
-static uint relay_sm  = 0;
-
-static void pio_init_relay(void) {
+void pio_init_relay(void) {
     uint offset = pio_add_program(relay_pio, &vsif_relay_program);
     pio_sm_config c = vsif_relay_program_get_default_config(offset);
 
+    /* in_base = GPIO0 (A0): in pins, 32 でアドレス+データ+制御線を一括取り込む */
     sm_config_set_in_pins(&c, PIN_A0);
-    sm_config_set_jmp_pin(&c, PIN_RD);          /* 読み/書きの振り分け */
-    sm_config_set_in_shift(&c, true, false, 32); /* 手動 push、threshold 32 */
-    sm_config_set_out_shift(&c, true, false, 32);/* OSR は下位から out（A0 が先） */
-    sm_config_set_sideset(&c, 1, true, false);  /* side-set 1bit, opt */
-    sm_config_set_sideset_pins(&c, PIN_WAIT);
+    /* jmp_pin = /RD: 読み/書きの振り分け（ロガーは /WR を設定するが
+     * 自プログラムでは使っていない。本機は /RD を実際に使う） */
+    sm_config_set_jmp_pin(&c, PIN_RD);
+    /* 右シフト、autopush 無効（.pio が手動 push するため）、threshold=32
+     * （ロガーは左シフト。こちらは OSR の下位ビット側からアドレスを
+     *   判定し、事前配置ワードのバイト選択も下位から行うため右シフト） */
+    sm_config_set_in_shift(&c, true, false, 32);
+    /* out_base = GPIO16 (D0), 8本: データバスの値ラッチ用 */
+    sm_config_set_out_pins(&c, PIN_D0, 8);
+    sm_config_set_out_shift(&c, true, false, 32);
 
-    /* アドレスバス＋データバスを PIO 入力に（サンプリング用）。
-     * /RD・/WR・/IORQ はロガーと同様 pio_gpio_init しない
-     * （enter_safe_state の設定を維持し、wait/jmp pin はパッド入力で読む）。 */
+    /* GPIO0-23（A0-A15, D0-D7）を PIO 入力として初期化
+     * GPIO24-28（/RD, /WR, /IORQ, /SLTSL, /WAIT）は pio_gpio_init() しない
+     * （enter_safe_state() の設定を維持するため） */
     for (int i = PIN_A0; i <= PIN_D7; i++) {
         pio_gpio_init(relay_pio, i);
         pio_sm_set_consecutive_pindirs(relay_pio, relay_sm, i, 1, false);
     }
-    pio_sm_init(relay_pio, relay_sm, offset, &c);   /* SM はまだ有効化しない */
 
-    /* /WAIT の引き継ぎ: ピンを PIO の出力にする前に、side-set の出力値を
-     * 先に 1（解放）へしておく。SM 停止中に pio_sm_exec で先頭命令
-     * （nop side 1）を1回実行すると side-set 出力が 1 になるので、
-     * 出力へ切り替えた瞬間に /WAIT が Low へ落ちることはない。
-     * ピンがまだ入力の間は enter_safe_state のプルアップが High を保ち、
-     * それまではロガーと同じく SIO 出力 High で解放を維持している。 */
-    pio_sm_exec(relay_pio, relay_sm, vsif_relay_program_instructions[0]);
-    pio_gpio_init(relay_pio, PIN_WAIT);
-    pio_sm_set_consecutive_pindirs(relay_pio, relay_sm, PIN_WAIT, 1, true);
+    pio_sm_init(relay_pio, relay_sm, offset, &c);
 
+    /* oe_gate: データバスの OE 専用 SM */
+    uint offset2 = pio_add_program(relay_pio, &oe_gate_program);
+    pio_sm_config c2 = oe_gate_program_get_default_config(offset2);
+    sm_config_set_out_pins(&c2, PIN_D0, 8);
+    sm_config_set_out_shift(&c2, true, false, 32);
+    pio_sm_init(relay_pio, oe_sm, offset2, &c2);
+    pio_sm_set_consecutive_pindirs(relay_pio, oe_sm, PIN_D0, 8, false);
+
+    /* オンボードLED初期化 */
     gpio_init(PICO_DEFAULT_LED_PIN);
     gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
     gpio_put(PICO_DEFAULT_LED_PIN, 0);
 }
 
-/* core1 がサンプルを受け取れるようになってから SM を動かす。
- * SM を先に有効化すると、有効化から core1 起動までの間に来た
- * 自ポート宛の読みが、応答者不在のまま /WAIT で駐車してしまう。 */
-static void relay_start(void) {
-    pio_sm_set_enabled(relay_pio, relay_sm, true);
-}
+/* ===== core1: バス係 =====
+ * 役割は2つだけ。読みサイクルの応答そのものは PIO が事前配置ワードで
+ * 行うので、ここは読み経路には入らない。
+ *   1. PIO から書き込みイベントを受け、40h への選択書き込み
+ *      （有効化/無効化と oe_gate SM の有効化/無効化）と、
+ *      43h への ack 書き込み（FIFO 先頭の1件を確定させる）を処理する。
+ *   2. 事前配置ワード（40h-43h の読み値4バイト）を組み立てて、
+ *      変化したら PIO の TX FIFO へ投入する。FIFO 先頭の件は
+ *      release_us が到来するまで「データあり」を立てない
+ *      （時刻の管理はここで行い、Z80 側はポーリングするだけ）。
+ * ack の直後は、先に「データなし」のワード（ギャップ）を必ず1回
+ * 投入してから次の件を出す。Z80 側は ready の立ち下がりを観測して
+ * 初めて次の ready を信じるので、古いワードの読み直しによる
+ * 二重配送が起きない。 */
+static void core1_bus_tender(void) {
+    bool     relay_enabled = false;
+    bool     oe_on = false;
+    bool     gap_pending = false;   /* 次に投入するワードは ready=0 のギャップ */
+    uint32_t last_word = 0;         /* 初期投入した 0 と同じ */
 
-/* ===== core1: バス応答 =====
- * PIO からサンプルを受け取り、ポートごとに処理する。
- * 読みサイクルでは PIO が /WAIT を保持したまま解放トークンを待っているので、
- * ここでの処理時間はバスの正しさに影響しない。 */
-static volatile bool relay_enabled = false;
-
-static void core1_responder(void) {
     while (1) {
-        uint32_t raw = pio_sm_get_blocking(relay_pio, relay_sm);
-        uint8_t addr = (uint8_t)(raw & 0xFF);
-        uint8_t data = (uint8_t)((raw >> 16) & 0xFF);
-        bool is_write = !(raw & (1u << 25));    /* /WR が Low（書き込みサンプルの印） */
+        /* 書き込みイベントを全て処理する */
+        while (!pio_sm_is_rx_fifo_empty(relay_pio, relay_sm)) {
+            uint32_t raw = pio_sm_get(relay_pio, relay_sm);
+            uint8_t addr = (uint8_t)(raw & 0xFF);
+            uint8_t data = (uint8_t)((raw >> 16) & 0xFF);
+            bool is_write = !(raw & (1u << 25));    /* /WR が Low */
 
-        if (is_write) {
-            /* 書き込みは PIO が /WAIT をかけていないので、ここは素通し処理のみ。
-             * 40h への選択書き込みだけ扱う（反映は次の読みまでに間に合えばよい）。 */
+            if (!is_write) continue;    /* 割込み応答サイクル等の拾い物は無視 */
             if (addr == PORT_ID) {
                 relay_enabled = (data == RELAY_ID);
-            }
-            continue;
-        }
-
-        /* ここに来た読みは、PIO が 40h-43h と完全デコードして /WAIT で
-         * 駐車させたものだけ。サンプルのビット判定で読みに見えない場合
-         * でも、解放トークンは必ず返すこと。返し忘れると Z80 が /WAIT で
-         * 止まり続け、本体ごとハングする。駆動しない場合（未有効化など）
-         * も、値を出さずにトークンだけ返して解放する。 */
-        bool    drive = false;
-        bool    pop_after = false;
-        uint8_t byte = 0;
-
-        if (relay_enabled) {
-            switch (addr) {
-            case PORT_ID:
-                byte = RELAY_ID;
-                drive = true;
-                break;
-            case PORT_TGT: {
-                /* 先頭の件が来て、解放時刻になるまで待つ（Z80 は /WAIT で駐車中）。
-                 * ステージ1ではここで素直に待つ。長時間駐車の逃げはステージ2。 */
+            } else if (addr == PORT_DAT && relay_enabled) {
+                /* ack: 表示中の先頭1件を確定させる */
                 FifoEntry e;
-                while (!fifo_head(&e)) tight_loop_contents();
-                while (!time_due(e.release_us)) tight_loop_contents();
-                byte = e.port;
-                drive = true;
-                break;
-            }
-            case PORT_DAT: {
-                FifoEntry e;
-                while (!fifo_head(&e)) tight_loop_contents();
-                while (!time_due(e.release_us)) tight_loop_contents();
-                byte = e.data;
-                drive = true;
-                pop_after = true;               /* データ読みで1件確定 */
-                break;
-            }
-            case PORT_STAT: {
-                uint32_t n = fifo_count();
-                byte = (uint8_t)((n > 0 ? 0x01 : 0) |
-                                 (n >= FIFO_ENTRIES / 2 ? 0x02 : 0) |
-                                 (relay_enabled ? 0x04 : 0));
-                drive = true;
-                break;
-            }
-            default:
-                break;
+                if (fifo_head(&e) && time_due(e.release_us)) {
+                    fifo_pop();
+                    gap_pending = true;
+                }
             }
         }
 
-        if (drive) bus_drive(byte);
-        pio_sm_put_blocking(relay_pio, relay_sm, 0);    /* 解放トークン */
-        if (drive) {
-            /* /RD が戻るまで駆動を続け、戻ったら直ちにバスを離す */
-            while (gpio_get(PIN_RD) == 0) tight_loop_contents();
-            bus_release();
+        /* 事前配置ワードを組み立てる */
+        FifoEntry head;
+        bool has = fifo_head(&head);
+        bool ready = relay_enabled && has && time_due(head.release_us) && !gap_pending;
+        uint32_t n = fifo_count();
+        uint8_t b_id   = relay_enabled ? RELAY_ID : 0x00;
+        uint8_t b_stat = relay_enabled
+            ? (uint8_t)((ready ? 0x01 : 0x00) |
+                        (n >= FIFO_ENTRIES / 2 ? 0x02 : 0x00) | 0x04)
+            : 0x00;
+        uint8_t b_tgt  = ready ? head.port : 0x00;
+        uint8_t b_dat  = ready ? head.data : 0x00;
+        uint32_t word = (uint32_t)b_id |
+                        ((uint32_t)b_stat << 8) |
+                        ((uint32_t)b_tgt << 16) |
+                        ((uint32_t)b_dat << 24);
+        if (word != last_word && !pio_sm_is_tx_fifo_full(relay_pio, relay_sm)) {
+            pio_sm_put(relay_pio, relay_sm, word);
+            last_word = word;
+            gap_pending = false;    /* ギャップでも通常ワードでも、投入できたら次へ */
         }
-        if (pop_after) fifo_pop();
+
+        /* oe_gate の有効化はワード投入の後（選択直後の ID 読みが
+         * 新しいワードで応答されるように）。無効化も同じ順序でよい:
+         * 切り替えの契機は書き込みサイクルであり、その間 oe_gate が
+         * 読み応答中であることはない（バスサイクルは直列に進む）。 */
+        if (relay_enabled != oe_on) {
+            pio_sm_set_enabled(relay_pio, oe_sm, relay_enabled);
+            oe_on = relay_enabled;
+        }
+
+        tight_loop_contents();
     }
 }
 
@@ -316,13 +343,25 @@ static void core0_ingress(void) {
     }
 }
 
+/* ===== メイン ===== */
 int main(void) {
     stdio_init_all();
     sleep_ms(250);
     enter_safe_state();
+
     pio_init_relay();
-    multicore_launch_core1(core1_responder);
-    relay_start();              /* 応答者（core1）が立ってから SM を有効化 */
+
+    /* 事前配置の初期投入（SM 有効化の前に済ませる）:
+     * oe_gate には OE パターン、本体には「未選択」を表す 0 を入れる */
+    pio_sm_put_blocking(relay_pio, oe_sm, OE_PATTERN);
+    pio_sm_put_blocking(relay_pio, relay_sm, 0u);
+
+    /* core1 をバス係として起動 */
+    multicore_launch_core1(core1_bus_tender);
+
+    /* 本体 SM だけ有効化する。oe_gate はデバイス選択時に core1 が有効化する */
+    pio_sm_set_enabled(relay_pio, relay_sm, true);
+
     core0_ingress();
     return 0;
 }

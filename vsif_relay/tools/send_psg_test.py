@@ -20,7 +20,7 @@ USB CDC でバイト列を送る。内容は PSG チャンネルAの短いフレ
 
 前提:
     - MSXpi に vsif_relay.uf2 を書き込み済みで、MSX に装着されていること
-    - MSX 側では vsif_relay_stub.rom が駐車ループを回していること
+    - MSX 側では vsif_relay_stub.rom が転送ループを回していること
     - MSXpi と PC を USB で接続する順序は README の注意事項に従うこと
 
 テスト形式（先頭マジック 'V','R',1 の後にレコード列）:
