@@ -1,0 +1,94 @@
+; i8251_msxpi PIO プログラム (v2)
+;
+; ピーガー氏の i8251.uf2（typeA 向け）から抽出した PIO プログラムを、
+; 命令語レベルでそのまま再現したもの。抽出元の命令語:
+;   書き込みサンプラ: 2039 00c0 4018 20b9
+;   読み応答        : 2038 00c0 4018 80a0 a047 0069 6008 a0eb
+;                     7088 a742 a4e3 20b8 7888
+; ビルド時に生成ヘッダの命令語とこの一覧が一致することを確認する。
+;
+; 配置（元のファームウェアと同じ）:
+;   PIO0 SM0 = 書き込みサンプラ（命令メモリのオフセット 0 に配置）
+;   PIO0 SM1 = 読み応答（オフセット 4 に配置）
+; 2つのプログラムとも pioasm 上は原点 0 でアセンブルされ、SDK は
+; ジャンプ先を再配置しない。そのため読み応答側の `jmp pin, 先頭` は
+; 絶対アドレス 0、つまりサンプラ側の先頭へ飛ぶ。これは元の
+; ファームウェアの実物どおりの振る舞いで、メモリサイクル
+; （/IORQ High）で読み応答が迷い込んだ場合、サンプラの /WR 待ちを
+; 経由して自分の先頭（アドレス 4）へ戻ってくる。
+;
+; ピン配置は msx_bus_logger と同一
+; （ピーガー氏の MSXπ.pdf 由来、本人の無印 MSXpi で実証済み）:
+;   GPIO0-15  : A0-A15
+;   GPIO16-23 : D0-D7
+;   GPIO24    : /RD
+;   GPIO25    : /WR
+;   GPIO26    : /IORQ（jmp pin）
+;   GPIO27    : /SLTSL（不使用）
+;   GPIO28    : /WAIT（PIO では触らない。C 側がロガーと同じく
+;                      SIO 出力 High に保持し続ける）
+;   GPIO29    : /BUSDIR（読み応答のサイドセットで駆動する）
+;
+; 設定（C側。元のファームウェアのレジスタ値そのまま）:
+;   両 SM: clkdiv = 1.0（250MHz そのまま）、jmp_pin = GPIO26
+;   SM0: pinctrl = 0x00807410, shiftctrl = 0x01890000
+;   SM1: pinctrl = 0x40807410, shiftctrl = 0x01890000
+;        （in_base=0, out_base=16, out_count=8,
+;          sideset_base=29, sideset_count=2（opt 込み）,
+;          autopush 有効・push threshold=24, out は右シフト）
+
+; ===== 書き込みサンプラ（PIO0 SM0） =====
+; I/O 書き込みサイクルを検出し、GPIO0-23 のサンプルを CPU へ送る。
+; /IORQ が High のメモリサイクルではサンプルしない。
+; サンプル形式: [7:0]=A0-A7, [15:8]=A8-A15, [23:16]=D0-D7
+; （in は左シフト、autopush threshold=24 で自動 push）。
+.program i8251_wr_sampler
+.wrap_target
+wait_wr:
+    wait 0 pin, 25          ; /WR が Low になるまで待つ
+    jmp pin, wait_wr        ; /IORQ が High = メモリサイクル → 対象外
+    in pins, 24             ; GPIO0-23 を一括サンプル（autopush）
+    wait 1 pin, 25          ; /WR が High に戻るまで待つ
+.wrap
+
+; ===== 読み応答（PIO0 SM1） =====
+; I/O 読みサイクルを検出してサンプルを CPU へ送り（autopush）、
+; そのサイクルのうちに CPU が返す応答ワードを pull block で待って
+; データバスを駆動する。元のファームウェアと同形。
+;
+; 応答ワード（CPU が返す 32bit）:
+;   byte0 [7:0]   : 読み値（命令6の out pins が消費する）
+;   byte1-3       : 命令では消費されない。ただしワード全体が
+;                   0 だと命令5で「応答しない」判定になるため、
+;                   読み値が 00h のときでもワードが 0 にならない
+;                   よう、CPU は 0xFFFFFF00 | 読み値 を返す
+;                   （彼の実装どおり）。
+;   応答しない読みではワード全体が 0。
+;
+; 駆動と解放は SM の中で完結する:
+;   命令7 `mov osr, !null` で OSR を FFh だらけにし、命令8の
+;   out pindirs で全ピンを出力にして駆動を開始する（/BUSDIR=Low）。
+;   命令10 `mov osr, null` で OSR を 0 にし、/RD の立ち上がりを
+;   待って命令12の out pindirs で全ピンを入力に戻して解放する
+;   （/BUSDIR=High）。CPU は解放に関与しない。
+.program i8251_rd_server
+.side_set 1 opt
+.wrap_target
+wait_rd:
+    wait 0 pin, 24              ; /RD が Low になるまで待つ
+    jmp pin, wait_rd            ; /IORQ が High = メモリサイクル → 応答しない
+    in pins, 24                 ; GPIO0-23 を一括サンプル（autopush）
+    pull block                  ; CPU が応答ワードを入れるまで待つ
+    mov y, osr                  ; Y = 応答ワード
+    jmp !y, no_drive            ; ワード 0 = 応答しない
+    out pins, 8                 ; byte0 を D0-D7 の出力値へ
+    mov osr, !null              ; OSR = FFFFFFFFh（駆動マスクの生成）
+    out pindirs, 8 side 0       ; pindirs = FFh → 駆動開始。
+                                ; 同時に /BUSDIR = Low
+no_drive:
+    mov y, y [7]                ; 8 サイクルの遅延
+    mov osr, null [4]           ; OSR = 0（解放マスクの生成）
+    wait 1 pin, 24              ; /RD の立ち上がりを待つ
+    out pindirs, 8 side 1       ; pindirs = 0 → バスを解放。
+                                ; 同時に /BUSDIR = High
+.wrap
