@@ -1,0 +1,62 @@
+; diag_obs.pio - 診断版ファームウェアの受動オブザーバ（PIO1）
+;
+; 応答側（PIO0 の SM0/SM1、ピーガー氏のプログラム）には一切触らず、
+; 空いている PIO1 でバスを観測だけする。両プログラムとも
+; out 命令・サイドセットを持たず、ピンの方向を変えることは
+; 構造的にあり得ない（全ピン入力のまま観測する）。
+;
+; ピン機能は PIO0 側が持っているため、こちらでは pio_gpio_init を
+; 呼ばない。RP2040 の PIO 入力は機能選択によらずパッドから読める
+; （msx_bus_logger で実証済み）。
+;
+; 設定（C 側）: in_base = 0、jmp_pin = GPIO26（/IORQ）、
+; autopush 有効・threshold 32・左シフト、FIFO は RX 結合（深さ 8）、
+; clkdiv = 1.0（250MHz。1 サイクル = 4ns）。
+;
+; サンプルは GPIO0-31 の 32bit 一括。ビット配置:
+;   [7:0]   A0-A7（ポート番号は下位 8bit）
+;   [15:8]  A8-A15
+;   [23:16] D0-D7
+;   bit24   /RD、bit25 /WR、bit26 /IORQ、bit29 /BUSDIR
+;
+; 読み観測は1サイクルにつき4ワード push する:
+;   ph1: /RD 立ち下がり検出直後（数十 ns）
+;   ph2: ph1 から約 256ns 後（サイクル中盤）
+;   ph3: ph2 から約 256ns 後（サイクル終盤、立ち上がり前）
+;   post: /RD 立ち上がり直後（bit24 = 1。これがグループの終端）
+; 書き込み観測は1サイクルにつき2ワード push する:
+;   fall: /WR 立ち下がり直後
+;   rise: /WR 立ち上がり直後（bit25 = 1。これがグループの終端）
+; グループの終端はサンプル内のストローブビットで判別できるため、
+; FIFO ストールで途中が欠けても CPU 側で「個数が合わない
+; グループ」として検出できる（FDEBUG の RXSTALL でも数える）。
+
+; ===== I/O 読み観測（PIO1 SM0） =====
+.program diag_obs_rd
+.wrap_target
+idle:
+    wait 1 pin, 24          ; /RD が High（サイクル外）になるまで待つ
+    wait 0 pin, 24          ; /RD 立ち下がり
+    jmp pin, idle           ; /IORQ High = メモリサイクル → 対象外
+    in pins, 32             ; ph1
+    nop [31]
+    nop [31]                ; 64 サイクル ≒ 256ns
+    in pins, 32             ; ph2
+    nop [31]
+    nop [31]                ; 64 サイクル ≒ 256ns
+    in pins, 32             ; ph3
+    wait 1 pin, 24          ; /RD 立ち上がり
+    in pins, 32             ; post（グループ終端）
+.wrap
+
+; ===== I/O 書き込み観測（PIO1 SM1） =====
+.program diag_obs_wr
+.wrap_target
+idle:
+    wait 1 pin, 25          ; /WR が High になるまで待つ
+    wait 0 pin, 25          ; /WR 立ち下がり
+    jmp pin, idle           ; /IORQ High = メモリサイクル → 対象外
+    in pins, 32             ; fall
+    wait 1 pin, 25          ; /WR 立ち上がり
+    in pins, 32             ; rise（グループ終端）
+.wrap
