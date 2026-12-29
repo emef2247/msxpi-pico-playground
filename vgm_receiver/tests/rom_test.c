@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: MIT
+// Exercise the assembled ROM with synthetic USB FIFO data and BIOS stubs.
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <z80ex/z80ex.h>
+
+enum Scenario {
+    CLEAN, DUPLICATE, CORRUPT, REORDERED, ABSENT, LEGACY, EMPTY_FIFO, NO_V_KEY,
+    USB_CLEAN, USB_CORRUPT, USB_EMPTY, VGM_CLEAN, VGM_BAD_TAIL, VGM_STOP, VGM_BUSY, VGM_OPLL, VGM_AUDIO,
+    VGM_OPM, VGM_SCC, VGM_SCCI, VGM_OPNB, VGM_LONG
+};
+enum Scan { NO_SCAN, SCAN_MOON, SCAN_AUDIO, SCAN_ABSENT, SCAN_CANCEL,
+            SCAN_DUAL_OPN, SCAN_OPN_AND_OPNA, SCAN_NO_TIMER, SCAN_NO_SSG, SCAN_STUCK_BUSY,
+            SCAN_Y8950_SECOND, SCAN_OPL_LEGACY, SCAN_OPN3, SCAN_OPN3_COMPAT, SCAN_OPL4,
+            TRACE_AUDIO, TRACE_MOON, ASSIGN_AUDIO, BULK_SCAN, CORE_SCAN };
+enum OplKind { OPL_NONE, OPL_LEGACY, OPL3_L, OPL4, Y8950 };
+enum { REQUEST = 0x10, BEGIN = 0x11, READ_DONE = 0x12, BLOCK_DONE = 0x13, FINISH = 0x14, ABORT = 0x15,
+       FIRST_WRITE = 0x16, BAD_FRAME = 0x17, VGM_INFO = 0x18, VGM_START = 0x19, BUSY_TIMEOUT = 0x1a };
+
+typedef struct { uint8_t target, reg, value; } SoundWrite;
+enum { LONG_FRAMES = 2049, LONG_WRITES_PER_FRAME = 32 };
+static SoundWrite long_write(unsigned index) {
+    const unsigned chip = index / LONG_WRITES_PER_FRAME % 3;
+    const uint8_t targets[] = {0, 1, 3}, regs[] = {0, 0x40, 0x30};
+    return (SoundWrite){targets[chip], regs[chip], (uint8_t)index};
+}
+typedef struct {
+    uint8_t reg, ssg, timer_hi, timer_lo;
+    unsigned overflow_at, timer_writes;
+} OpnProbe;
+typedef struct {
+    uint8_t address, timer, status, waveform, level;
+    unsigned accesses, key_ons, tone_waveforms;
+    bool pcm_active;
+} OplProbe;
+static const SoundWrite layered[] = {
+    {0,7,0xbe}, {0,0,0x40}, {2,5,1}, {3,0x28,0x10}, {1,0xb0,0x31}, {4,0xb4,0xc0}, {0,0,0x50}
+};
+static const unsigned starts[] = {0, 2, 3, 4, 5, 6, 7};
+static const SoundWrite opll[] = {{7, 0x20, 0x19}, {14, 0x20, 0x18}, {15, 0x20, 0x1b}};
+static const SoundWrite y8950[] = {{6, 0xb0, 0x32}, {6, 0xb0, 0x12}, {6, 0x43, 0x10}};
+static const SoundWrite slot_tones[][3] = {
+    {{32, 0x20, 0xc7}, {32, 8, 0x78}, {32, 8, 0}},
+    {{33, 0, 0x5a}, {33, 0x8f, 1}, {33, 0x8f, 0}},
+    {{34, 0, 0x5a}, {34, 0xaf, 1}, {34, 0xaf, 0}},
+    {{35, 0, 0x69}, {35, 8, 10}, {35, 8, 0}},
+};
+
+typedef struct {
+    uint8_t mem[65536], psg[16], frame[99], reg;
+    unsigned selected, requested, received, next, writes, aborted, finished;
+    unsigned phase, cycles, at, read_cycles, psg_cycles, frame_size;
+    unsigned ready_at, first_writes, bad_frames;
+    unsigned busy_timeouts;
+    enum Scan scan;
+    unsigned keys, scan_accesses;
+    OpnProbe opn[2];
+    OplProbe opl[3];
+    uint8_t moon_upper_reg, moon_mode, wave_reg, pcm_level;
+    bool pcm_playing;
+    uint8_t fm_regs[7], opll_reg[3], gates[2], assigned;
+    uint8_t cart_regs[256], cart_reg;
+    bool cart_bank_open, cart_scci;
+    uint8_t inventory[26];
+    unsigned inventory_count;
+    bool inventory_active;
+    SoundWrite timed_writes[12];
+    enum Scenario scenario;
+    char screen[2048];
+    size_t screen_len;
+} Machine;
+
+static bool opn_present(enum Scan scan, unsigned bank) {
+    return bank == 0 ? scan >= SCAN_DUAL_OPN && scan <= SCAN_STUCK_BUSY :
+                       scan == SCAN_DUAL_OPN || scan == SCAN_MOON || scan == SCAN_OPN_AND_OPNA ||
+                       scan == SCAN_OPN3 || scan == SCAN_OPN3_COMPAT || scan == BULK_SCAN;
+}
+
+static enum OplKind opl_kind(enum Scan scan, unsigned bank) {
+    if (scan == SCAN_MOON || scan == BULK_SCAN) return bank == 2 ? OPL3_L : bank == 0 ? Y8950 : OPL_NONE;
+    if (scan == SCAN_AUDIO && bank == 0) return OPL3_L;
+    if (scan == SCAN_Y8950_SECOND && bank == 1) return Y8950;
+    if ((scan == SCAN_OPL4 || scan == TRACE_MOON) && bank == 2) return OPL4;
+    if (scan == TRACE_AUDIO && bank == 0) return Y8950;
+    if (scan == ASSIGN_AUDIO && bank == 1) return Y8950;
+    if (scan == SCAN_OPL_LEGACY && bank == 0) return OPL_LEGACY;
+    return OPL_NONE;
+}
+
+static void write_timed(Machine *m, unsigned target, uint8_t reg, uint8_t val) {
+    if (m->phase != 2) return;
+    if (m->scenario == VGM_LONG) {
+        const SoundWrite expected = long_write(m->writes++);
+        assert(target == expected.target && reg == expected.reg && val == expected.value);
+        return;
+    }
+    assert(m->writes < sizeof m->timed_writes / sizeof m->timed_writes[0]);
+    m->timed_writes[m->writes++] = (SoundWrite){target, reg, val};
+}
+
+static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, void *arg) {
+    Machine *m = arg;
+    if (fetch && addr == 0xa2 && m->screen_len + 1 < sizeof m->screen)
+        m->screen[m->screen_len++] = z80ex_get_reg(cpu, regAF) >> 8;
+    if (fetch && addr == 0x9f) {
+        int key = m->scenario >= VGM_CLEAN ? 'P' : m->scenario >= USB_CLEAN ? 'U' : 'D';
+        if (m->scenario == ABSENT || m->scenario == LEGACY) key = 27;
+        if (m->scenario == VGM_OPLL && m->keys++ == 0) key = 'L';
+        if (!m->scan && m->scenario >= VGM_OPM && m->scenario <= VGM_OPNB && m->keys < 4) {
+            const char choice[] = {'S', "OCIN"[m->scenario - VGM_OPM], '3', 'Y'};
+            key = choice[m->keys++];
+        }
+        if (m->scan) {
+            if (m->keys == 0) key = m->scan == BULK_SCAN ? 'B' : m->scan == ASSIGN_AUDIO ? 'A' : m->scan >= TRACE_AUDIO ? 'I' : 'C';
+            if (m->keys == 1) key = m->scan == ASSIGN_AUDIO ? '2' : m->scan == TRACE_AUDIO ? '0' :
+                                   m->scan == TRACE_MOON ? '4' : m->scan == SCAN_CANCEL ? 'N' : 'Y';
+            if (m->scan == ASSIGN_AUDIO && m->keys >= 2 && m->keys <= 4)
+                key = "21Y"[m->keys - 2];
+            if (m->scan == CORE_SCAN && m->keys < 4) key = "K1BY"[m->keys];
+            ++m->keys;
+        }
+        z80ex_set_reg(cpu, regAF, key << 8);
+    }
+    if (fetch && (addr == 0x000c || addr == 0x0014)) {
+        const uint8_t slot = z80ex_get_reg(cpu, regAF) >> 8;
+        const uint16_t hl = z80ex_get_reg(cpu, regHL);
+        const uint8_t value = z80ex_get_reg(cpu, regDE);
+        if (addr == 0x000c) {
+            uint8_t result = 0xff;
+            if (m->scan == BULK_SCAN || m->scan == CORE_SCAN) {
+                if (slot==0x89 && hl>=0x4018 && hl<=0x401f)
+                    result=(m->scan==BULK_SCAN?"PAC2OPLL":"DUMYOPLL")[hl-0x4018];
+                if (slot==0x86 && hl>=0x0080 && hl<=0x0085) result="MCHFM0"[hl-0x0080];
+                if (m->scan==BULK_SCAN && slot==0x86 && hl==0x3ff1)
+                    result=m->cart_regs[0x14]==0x0a ? 2 : 0;
+            }
+            if (m->scenario == VGM_OPLL) {
+                if (slot == 0 && hl >= 0x401c && hl <= 0x401f) result = "OPLL"[hl - 0x401c];
+                if (slot == 0x81 || slot == 0x85) {
+                    if (hl >= 0x4018 && hl <= 0x401f) result = "PAC2OPLL"[hl - 0x4018];
+                    if (hl == 0x7ff6) result = m->gates[slot == 0x85];
+                }
+            }
+            if (!m->scan && m->scenario >= VGM_OPM && m->scenario <= VGM_OPNB) {
+                assert(slot == 3);
+                if (hl == 0x3ff1) result = m->cart_regs[0x14] == 0x0a ? 2 : 0;
+                if (hl == 0x7c01 && m->cart_bank_open)
+                    result = m->cart_reg == 0xff ? 1 : m->cart_regs[m->cart_reg];
+                if ((hl == 0x9800 || hl == 0xb800) && m->cart_bank_open) result = m->cart_regs[0];
+            }
+            z80ex_set_reg(cpu, regAF, result << 8);
+        } else if (m->scan == BULK_SCAN && slot==0x86 && (hl==0x3ff0 || hl==0x3ff1)) {
+            if (hl==0x3ff0) m->cart_reg=value;
+            else {
+                m->cart_regs[m->cart_reg]=value;
+                write_timed(m,32,m->cart_reg,value);
+            }
+        } else if (m->scan == ASSIGN_AUDIO) {
+            assert(slot == 0x86 && hl == 0x7fff && value == 2);
+            m->assigned = value;
+        } else if (m->scenario >= VGM_OPM) {
+            assert(slot == 3);
+            if (hl == 0x3ff0 || hl == 0x7c00) m->cart_reg = value;
+            else if (hl == 0x3ff1 || hl == 0x7c01) {
+                if (hl == 0x7c01) assert(m->cart_bank_open);
+                m->cart_regs[m->cart_reg] = value;
+                write_timed(m, hl == 0x3ff1 ? 32 : 35, m->cart_reg, value);
+            } else if (hl == 0xbffe) {
+                m->cart_scci = value == 0x20;
+            } else if (hl == 0x7000 || hl == 0x9000 || hl == 0xb000) {
+                if (hl == 0xb000 && value) assert(m->cart_scci);
+                m->cart_bank_open = value != 0;
+            } else {
+                assert(m->cart_bank_open && (hl >> 8) == (m->cart_scci ? 0xb8 : 0x98));
+                m->cart_regs[hl & 255] = value;
+                write_timed(m, m->cart_scci ? 34 : 33, hl & 255, value);
+            }
+        } else {
+            assert(m->scenario == VGM_OPLL && (slot == 0x81 || slot == 0x85));
+            const unsigned index = (slot == 0x85);
+            if (hl == 0x7ff6) m->gates[index] = value;
+            else if (hl == 0x7ff4) m->opll_reg[index + 1] = value;
+            else {
+                assert(hl == 0x7ff5 && !(m->gates[index] & 1));
+                write_timed(m, 14 + index, m->opll_reg[index + 1], value);
+            }
+        }
+    }
+    return m->mem[addr];
+}
+
+static void memory_write(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, Z80EX_BYTE val, void *arg) {
+    (void)cpu;
+    ((Machine *)arg)->mem[addr] = val;
+}
+
+static Z80EX_BYTE port_read(Z80EX_CONTEXT *cpu, Z80EX_WORD port, void *arg) {
+    (void)cpu;
+    Machine *m = arg;
+    const unsigned low = port & 0xff;
+    if (m->scan && low >= 0x12 && low <= 0x15) {
+        assert(port == low);
+        const unsigned bank = (low - 0x12) / 2;
+        const OpnProbe *chip = &m->opn[bank];
+        if (!opn_present(m->scan, bank)) return 0xff;
+        if (!(low & 1)) {
+            if (!bank && m->scan == SCAN_STUCK_BUSY) return 0x80;
+            return chip->overflow_at && m->cycles >= chip->overflow_at ? 1 : 0;
+        }
+        if (bank && chip->reg == 0xff) {
+            if (m->scan == SCAN_OPN3) return 2;
+            if (m->scan == SCAN_MOON || m->scan == SCAN_OPN_AND_OPNA || m->scan == SCAN_OPN3_COMPAT || m->scan == BULK_SCAN) return 1;
+        }
+        if (chip->reg == 0 && m->scan != SCAN_NO_SSG) return chip->ssg;
+        return 0xff;
+    }
+    switch (port & 0xff) {
+        case 0x40: return m->selected && m->scenario != ABSENT ? 0x96 : 0xff;
+        case 0x41: return m->scenario == LEGACY ? 0x85 : 0xb8;
+        case 0x14: return (m->scenario == VGM_BUSY && m->phase == 2 && m->requested == 3) ? 0x80 : 0;
+        case 0x16: return m->pcm_playing ? 0x20 : 0;
+        case 0x7f:
+            return opl_kind(m->scan, 2) == OPL4 && m->moon_mode == 3 && m->wave_reg == 2 ? 0x20 : 0xff;
+        case 0xc0: case 0xc1: case 0xc2: case 0xc3: case 0xc4: case 0xc5: {
+            const unsigned bank = (low - 0xc0) / 2;
+            const enum OplKind kind = opl_kind(m->scan, bank);
+            const OplProbe *chip = &m->opl[bank];
+            if (m->scan == ASSIGN_AUDIO && !m->assigned) return 0xff;
+            if (kind == OPL_NONE) return 0xff;
+            if (!(low & 1)) return chip->status | (chip->pcm_active ? 1 : 0);
+            return kind == OPL3_L && chip->address == 2 ? chip->timer : 0xff;
+        }
+        case 0x42:
+            if (m->cycles < m->ready_at || m->next >= m->frame_size) return 0;
+            if (m->scenario >= VGM_CLEAN && m->requested && m->next == 0 && m->frame[1] >= 1 && m->frame[1] <= 32) {
+                m->phase = 2;
+                m->at = m->cycles;
+            }
+            return m->frame[m->next++];
+        case 0xa2: return m->psg[m->reg];
+        default: return 0xff;
+    }
+}
+
+static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void *arg) {
+    (void)cpu;
+    Machine *m = arg;
+    const unsigned low = port & 0xff;
+    if (m->scan && (low == 0xc6 || low == 0xc7)) {
+        if (low == 0xc6) m->moon_upper_reg = val;
+        else {
+            assert(m->moon_upper_reg == 5);
+            m->moon_mode = val;
+        }
+        return;
+    }
+    if (m->scan && low == 0x7e) {
+        m->wave_reg = val;
+        return;
+    }
+    if (m->scan && (low == 0x16 || low == 0x17)) {
+        if (low == 0x16) m->fm_regs[4] = val;
+        else if (m->fm_regs[4] == 0x0b) m->pcm_level = val;
+        else if (m->fm_regs[4] == 0) {
+            if (val == 0x80) assert(!m->pcm_level);
+            m->pcm_playing = val == 0x80 && m->scan != SCAN_OPN3_COMPAT;
+        }
+        return;
+    }
+    if (m->scan && low >= 0x12 && low <= 0x15) {
+        assert(port == low);
+        ++m->scan_accesses;
+        const unsigned bank = (low - 0x12) / 2;
+        if (!opn_present(m->scan, bank)) return;
+        OpnProbe *chip = &m->opn[bank];
+        if (!(low & 1)) chip->reg = val;
+        else if (chip->reg == 0) chip->ssg = val;
+        else if (chip->reg == 0x24) chip->timer_hi = val;
+        else if (chip->reg == 0x25) chip->timer_lo = val;
+        else if (chip->reg == 0x27) {
+            ++chip->timer_writes;
+            if (val == 0x30) chip->overflow_at = 0;
+            if (val == 5 && chip->timer_hi == 0xff && chip->timer_lo == 3 && m->scan != SCAN_NO_TIMER)
+                chip->overflow_at = m->cycles + 128;
+        }
+        return;
+    }
+    if (m->scan && low >= 0xc0 && low <= 0xc5) {
+        ++m->scan_accesses;
+        const unsigned bank = (low - 0xc0) / 2;
+        const enum OplKind kind = opl_kind(m->scan, bank);
+        OplProbe *chip = &m->opl[bank];
+        ++chip->accesses;
+        if (kind == OPL_NONE) return;
+        if (!(low & 1)) chip->address = val;
+        else if (chip->address == 2) chip->timer = val;
+        else if (chip->address == 4) chip->status = val == 0x21 ? 0xc0 : 0;
+        else if (chip->address == 0x12) chip->level = val;
+        else if (chip->address == 7 && kind == Y8950) {
+            assert(val == 0x80 || val == 0 || val == 1);
+            if (val == 0x80) assert(chip->level == 0);
+            chip->pcm_active = val == 0x80;
+        } else if (chip->address == 0xe3) chip->waveform = val;
+        else if (chip->address == 0xb0 && (val & 0x20)) {
+            chip->tone_waveforms = (chip->tone_waveforms << 4) | chip->waveform;
+            ++chip->key_ons;
+        }
+        return;
+    }
+    switch (port & 0xff) {
+        case 0x40: m->selected = val == 0x69; break;
+        case 0xa0: m->reg = val & 15; break;
+        case 0x7c: m->opll_reg[0] = val; break;
+        case 0x7d:
+            assert(!(m->gates[0] & 1) && !(m->gates[1] & 1));
+            write_timed(m, 7, m->opll_reg[0], val);
+            break;
+        case 0xc0: case 0xc2: m->fm_regs[5 + (low - 0xc0) / 2] = val; break;
+        case 0xc1: case 0xc3: {
+            const unsigned target = 5 + (low - 0xc1) / 2;
+            write_timed(m, target, m->fm_regs[target], val);
+            break;
+        }
+        case 0xa1:
+            m->psg[m->reg] = val;
+            if (m->scenario == VGM_LONG) {
+                write_timed(m, 0, m->reg, val);
+                break;
+            }
+            if (m->phase == 2) {
+                if (m->scenario >= VGM_CLEAN)
+                    m->timed_writes[m->writes] = (SoundWrite){0, m->reg, val};
+                if (m->scenario < USB_CLEAN) {
+                    assert(m->reg == 0 && val >= 0x40 && val <= 0x7f);
+                } else if (m->reg == 7) {
+                    assert(val == 0x7e); // previous I/O directions preserved
+                } else {
+                    assert(m->reg == 0 && val >= 0x40 && val <= 0x7f);
+                }
+                ++m->writes;
+            }
+            break;
+        case 0xc4: m->fm_regs[1] = val; break;
+        case 0xc6: m->fm_regs[2] = val; break;
+        case 0x14: m->fm_regs[3] = val; break;
+        case 0x16: m->fm_regs[4] = val; break;
+        case 0xc5: case 0xc7: case 0x15: case 0x17: {
+            const unsigned low = port & 0xff;
+            const unsigned target = low >= 0xc5 ? 1 + (low - 0xc5) / 2 : 3 + (low - 0x15) / 2;
+            write_timed(m, target, m->fm_regs[target], val);
+            break;
+        }
+        case 0x43:
+            assert(m->selected);
+            if (m->inventory_active) {
+                m->inventory[m->inventory_count++]=val;
+                if (m->inventory_count==sizeof m->inventory) m->inventory_active=false;
+                break;
+            }
+            if (val==0x1b) { m->inventory_active=true; break; }
+            switch (val) {
+                case REQUEST:
+                    assert(m->next == m->frame_size &&
+                           m->requested < (m->scenario == VGM_LONG ? LONG_FRAMES + 1 : 8));
+                    ++m->requested;
+                    if (m->scenario == EMPTY_FIFO || m->scenario == USB_EMPTY) break;
+                    m->frame[0] = 0xa5;
+                    if (m->scenario == VGM_LONG) {
+                        const unsigned group = m->requested - 1;
+                        const unsigned count = group < LONG_FRAMES ? LONG_WRITES_PER_FRAME : 0;
+                        const unsigned start = group * LONG_WRITES_PER_FRAME;
+                        m->frame[1] = (uint8_t)count;
+                        m->frame[2] = (uint8_t)group;
+                        if (count) {
+                            m->frame[3] = long_write(start).target;
+                            for (unsigned i = 0; i < count; ++i) {
+                                const SoundWrite row = long_write(start + i);
+                                m->frame[4 + 2*i] = row.reg;
+                                m->frame[5 + 2*i] = row.value;
+                            }
+                        }
+                        m->frame_size = count ? 5 + 2*count : 4;
+                        m->frame[m->frame_size - 1] = 0x5a;
+                        m->ready_at = m->cycles + 100;
+                        m->next = 0;
+                        break;
+                    }
+                    if (m->scenario >= VGM_CLEAN) {
+                        const bool extra = m->scenario >= VGM_OPLL;
+                        const SoundWrite *rows = m->scenario >= VGM_OPM ? slot_tones[m->scenario - VGM_OPM] :
+                                                 m->scenario == VGM_OPLL ? opll : m->scenario == VGM_AUDIO ? y8950 : layered;
+                        const unsigned group = m->requested - 1, frames = extra ? 3 : sizeof starts / sizeof starts[0] - 1;
+                        const unsigned n = group < frames ? extra ? 1 : starts[group + 1] - starts[group] : 0;
+                        const unsigned start = extra ? group : starts[group];
+                        m->frame[1] = m->scenario == VGM_STOP ? 0xff : n;
+                        m->frame[2] = group;
+                        if (n) {
+                            m->frame[3] = rows[start].target;
+                            for (unsigned i = 0; i < n; ++i) {
+                                const SoundWrite row = rows[start + i];
+                                m->frame[4 + 2*i] = row.reg;
+                                m->frame[5 + 2*i] = row.value;
+                            }
+                        }
+                        m->frame_size = m->scenario == VGM_STOP ? 3 : n ? 5 + 2*n : 4;
+                        m->frame[m->frame_size - 1] = m->scenario == VGM_BAD_TAIL ? 0 : 0x5a;
+                        m->next = 0;
+                        m->ready_at = m->cycles + 4096 * m->requested;
+                        break;
+                    }
+                    if (m->scenario >= USB_CLEAN) {
+                        const unsigned count = m->requested == 1 ? 32 : m->requested == 2 ? 3 : 0;
+                        uint8_t check = count ? count : 0x5a;
+                        m->frame[1] = count;
+                        for (unsigned i = 0; i < count; ++i) {
+                            unsigned seq = (m->requested - 1) * 32 + i;
+                            const uint8_t reg = seq == 0 ? 7 : 0, value = seq == 0 ? 0xbe : 0x40 + seq;
+                            m->frame[2+3*i] = seq;
+                            m->frame[3+3*i] = reg;
+                            m->frame[4+3*i] = value;
+                            check ^= seq ^ reg ^ value;
+                        }
+                        if (m->scenario == USB_CORRUPT && m->requested == 2) check ^= 1;
+                        m->frame[2+3*count] = check;
+                        m->frame_size = 3+3*count;
+                        m->next = 0;
+                        break;
+                    }
+                    m->frame_size = 97;
+                    for (unsigned i = 0; i < 32; ++i) {
+                        unsigned seq = (m->requested - 1) * 32 + i;
+                        if (m->requested == 1 && m->scenario == DUPLICATE && i == 1) seq = 0;
+                        if (m->requested == 1 && m->scenario == REORDERED && i < 2) seq = 1 - i;
+                        m->frame[3*i+1] = seq;
+                        m->frame[3*i+2] = (m->requested == 1 && i == 1 && m->scenario == CORRUPT) ? 14 : 0;
+                        m->frame[3*i+3] = 0x40 | (seq & 0x3f);
+                    }
+                    m->next = 0;
+                    break;
+                case BEGIN:
+                    assert(m->next == (m->scenario >= USB_CLEAN ? 2 : 1) && m->phase == 0);
+                    m->phase = 1; m->at = m->cycles;
+                    break;
+                case READ_DONE:
+                    assert(m->next == m->frame_size && m->phase == 1);
+                    m->phase = 2; m->read_cycles += m->cycles - m->at; m->at = m->cycles;
+                    break;
+                case BLOCK_DONE:
+                    assert(m->phase == 2);
+                    m->phase = 0; m->psg_cycles += m->cycles - m->at; ++m->received;
+                    break;
+                case FINISH: ++m->finished; break;
+                case ABORT: ++m->aborted; m->phase = 0; break;
+                case FIRST_WRITE:
+                    assert(m->scenario >= VGM_CLEAN && m->phase == 2 && m->cycles >= m->ready_at);
+                    ++m->first_writes;
+                    break;
+                case BAD_FRAME: ++m->bad_frames; m->phase = 0; break;
+                case BUSY_TIMEOUT: ++m->busy_timeouts; m->phase = 0; break;
+                case VGM_INFO:
+                    assert(m->scenario >= VGM_CLEAN && m->requested == 0);
+                    m->frame[0] = 0xa5;
+                    m->frame[1] = m->scenario == VGM_LONG ? 7 : m->scenario >= VGM_OPM ? 64 : m->scenario == VGM_OPLL ? 32 : m->scenario == VGM_AUDIO ? 16 :
+                                  (m->scenario == VGM_CLEAN || m->scenario == VGM_BUSY) ? 7 : 1;
+                    m->frame[2] = 0x5a;
+                    m->frame_size = 3;
+                    m->next = 0;
+                    break;
+                case VGM_START: assert(m->next == m->frame_size && m->requested == 0); break;
+                default: assert(val == (m->scenario >= VGM_CLEAN ? 3 : m->scenario >= USB_CLEAN ? 2 : 1));
+            }
+            break;
+    }
+}
+
+static Z80EX_BYTE interrupt_bus(Z80EX_CONTEXT *cpu, void *arg) {
+    (void)cpu; (void)arg;
+    return 0xff; // RST 38h (IM0).
+}
+
+static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
+    Machine m = {.scenario = scenario, .scan = scan, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
+    memcpy(m.mem + 0x4000, rom, 16384);
+    m.mem[0x141] = 0x3e; m.mem[0x142] = scenario == NO_V_KEY ? 8 : 0; m.mem[0x143] = 0xc9;
+    m.mem[0x38] = 0xfb; m.mem[0x39] = 0xc9; // EI; RET.
+    m.mem[0x0c] = m.mem[0x14] = m.mem[0x6c] = m.mem[0xa2] = m.mem[0x156] = m.mem[0x9f] = 0xc9;
+    m.mem[0xfcc2] = m.mem[0xfcc3] = 0x80;
+    if (scenario == VGM_OPLL) m.gates[0] = 0x11, m.gates[1] = 0x10;
+    m.mem[0xff01] = 0x30;
+    Z80EX_CONTEXT *cpu = z80ex_create(memory_read, &m, memory_write, &m,
+                                     port_read, &m, port_write, &m, interrupt_bus, &m);
+    assert(cpu);
+    z80ex_set_reg(cpu, regPC, rom[2] + 256 * rom[3]);
+    z80ex_set_reg(cpu, regSP, 0xff00);
+    const unsigned limit = scenario == VGM_LONG ? 100000000 : 3000000;
+    while (m.cycles < limit && z80ex_get_reg(cpu, regPC) != 0x3000) {
+        m.cycles += z80ex_step(cpu);
+        if (z80ex_doing_halt(cpu)) m.cycles += z80ex_int(cpu);
+    }
+    assert(z80ex_get_reg(cpu, regPC) == 0x3000 && !m.selected);
+    z80ex_destroy(cpu);
+    if (scenario == VGM_LONG) {
+        assert(m.finished == 1 && m.received == LONG_FRAMES && m.writes == LONG_FRAMES * LONG_WRITES_PER_FRAME);
+        assert(m.first_writes == LONG_FRAMES && !m.aborted && !m.bad_frames);
+        assert(strstr(m.screen, "VGM OK. Writes (hex): 0020"));
+        printf("long ROM playback: %u confirmed writes, %u frames\n", m.writes, m.received);
+        return;
+    }
+    if (scenario == CLEAN && !scan) {
+        assert(strstr(m.screen, "MSXpi hardware design by Piigaa\r\n"
+                      "Special thanks to Niga\r\n"
+                      "Special thanks to ITOKEN\r\n"
+                      "Scan build: MXPISCN9.ROM\r\n"));
+    }
+    if (scan) {
+        if (scan != ASSIGN_AUDIO) assert(strstr(m.screen, "Check that I/O ports do not overlap."));
+        if (scan == SCAN_CANCEL) {
+            assert(!m.scan_accesses && !strstr(m.screen, "Chip       I/O      Result"));
+        } else if (scan == TRACE_MOON) {
+            assert(strstr(m.screen, "OPL4 (wave ID)") && strstr(m.screen, "7Fh ID raw NEW2 off/on FF 20"));
+            assert(m.moon_mode == 0);
+        } else if (scan == TRACE_AUDIO || scan == ASSIGN_AUDIO) {
+            assert(strstr(m.screen, "Y8950 ADPCM compat") && strstr(m.screen, "00   00   C0   00   00   01   00"));
+            if (scan == ASSIGN_AUDIO) assert(m.assigned == 2 && !m.opl[0].accesses && !m.opl[2].accesses);
+        } else if (scan == BULK_SCAN) {
+            assert(m.inventory_count==26 && m.inventory[0]==0 && m.inventory[1]==2 &&
+                   m.inventory[2]==1 && m.inventory[3]==3 && m.inventory[4]==0);
+            assert(m.inventory[5+8]==1 && m.inventory[5+12]==4 && m.inventory[25]==0x5a);
+            assert(strstr(m.screen,"Inventory sent to MSXpi USB."));
+            assert(m.mem[0xc3a0]==0x86);
+        } else if (scan == CORE_SCAN) {
+            assert(m.inventory_count==26 && m.inventory[5+8]==1 && m.inventory[25]==0x5a);
+        } else {
+            assert(strstr(m.screen, "Chip       I/O      Result\r\n"
+                          "---------- -------- -----------------\r\n"
+                          "OPN        12h-13h  "));
+            for (unsigned i = 0; i < 3; ++i) assert(!m.opl[i].status && !m.opl[i].pcm_active);
+            const bool low_opn = scan == SCAN_DUAL_OPN || scan == SCAN_OPN_AND_OPNA;
+            const bool high_opna = scan == SCAN_MOON || scan == SCAN_OPN_AND_OPNA;
+            assert(strstr(m.screen, low_opn ? "OPN        12h-13h  OPN compatible" :
+                                    scan == SCAN_NO_SSG ? "OPN        12h-13h  SSG 5A got FF" :
+                                    scan == SCAN_NO_TIMER ? "OPN        12h-13h  No timer flag 00" :
+                                    scan == SCAN_STUCK_BUSY ? "OPN        12h-13h  Status timeout 80" :
+                                                              "OPN        12h-13h  Status timeout FF"));
+            assert(strstr(m.screen, high_opna ? "OPN/OPNA   14h-17h  OPNA (ADPCM-B)" :
+                                    scan == SCAN_DUAL_OPN ? "OPN/OPNA   14h-17h  OPN compatible" :
+                                    scan == SCAN_OPN3 ? "OPN/OPNA   14h-17h  OPN3-L (ID02)" :
+                                    scan == SCAN_OPN3_COMPAT ? "OPN/OPNA   14h-17h  ID01 PCM unproven" :
+                                                              "OPN/OPNA   14h-17h  Status timeout FF"));
+            if (high_opna) assert(strstr(m.screen, "Status1 idle/start/stop 00 20 00"));
+            if (scan == SCAN_OPN3_COMPAT) assert(strstr(m.screen, "Status1 idle/start/stop 00 00 00"));
+            assert(!m.opn[0].overflow_at && !m.opn[1].overflow_at);
+            if (high_opna) assert(!m.opn[1].timer_writes && m.opn[1].ssg == 0x43);
+            if (scan == SCAN_NO_TIMER || low_opn) assert(m.opn[0].ssg == 0x21 && m.opn[0].timer_writes == 3);
+            if (scan == SCAN_NO_SSG || scan == SCAN_STUCK_BUSY) assert(!m.opn[0].timer_writes);
+            if (scan == SCAN_DUAL_OPN) assert(m.opn[1].ssg == 0x43 && m.opn[1].timer_writes == 3);
+            assert(strstr(m.screen, scan == SCAN_MOON ? "OPL3 MOON  C4h-C7h  OPL3-L confirmed" :
+                                    scan == SCAN_OPL4 ? "OPL3 MOON  C4h-C7h  OPL4 (wave ID)" :
+                                                       "OPL3 MOON  C4h-C7h  Not confirmed"));
+            assert(strstr(m.screen, scan == SCAN_AUDIO ? "OPL AUDIO  C0h-C1h  OPL3-L confirmed" :
+                                    scan == SCAN_MOON ? "OPL AUDIO  C0h-C1h  Y8950 ADPCM compat" :
+                                    scan == SCAN_OPL_LEGACY ? "OPL AUDIO  C0h-C1h  OPL family only" :
+                                                             "OPL AUDIO  C0h-C1h  Not confirmed"));
+            if (scan == SCAN_AUDIO || scan == SCAN_OPL_LEGACY) {
+                assert(!m.opl[1].accesses && !strstr(m.screen, "OPL AUDIO2"));
+            } else {
+                assert(strstr(m.screen, scan == SCAN_Y8950_SECOND ? "OPL AUDIO2 C2h-C3h  Y8950 ADPCM compat" :
+                                                                   "OPL AUDIO2 C2h-C3h  Not confirmed"));
+            }
+        }
+        printf("scan %d OK\n", scan);
+    }
+    if (scenario <= REORDERED) {
+        assert(m.received == 8 && m.finished == 1);
+        assert(m.writes == (scenario == CORRUPT ? 255u : 256u));
+        assert(strstr(m.screen, scenario == DUPLICATE || scenario == CORRUPT ?
+                      "Missing        0001" : "Missing        0000"));
+        assert(strstr(m.screen, scenario == DUPLICATE ? "Duplicates     0001" : "Duplicates     0000"));
+        assert(strstr(m.screen, scenario == CORRUPT ? "Bad records    0001" : "Bad records    0000"));
+        assert(strstr(m.screen, scenario == REORDERED ? "Out of order   0002" :
+                                scenario == DUPLICATE ? "Out of order   0001" : "Out of order   0000"));
+    } else if (scenario == NO_V_KEY) {
+        assert(m.writes == 0 && m.requested == 0 && !m.screen_len);
+    } else if (scenario >= VGM_CLEAN) {
+        assert(m.psg[7] == 0x40);
+        if (scenario >= VGM_OPLL) {
+            assert(m.finished == 1 && m.received == 3 && m.writes == 3 && m.first_writes == 3);
+            const SoundWrite *rows = scenario >= VGM_OPM ? slot_tones[scenario - VGM_OPM] :
+                                     scenario == VGM_OPLL ? opll : y8950;
+            assert(!memcmp(m.timed_writes, rows, sizeof opll));
+            if (scenario == VGM_OPLL) {
+                assert(strstr(m.screen, "PSG A0-A2     SSG R0 readback 5A A5"));
+                assert(strstr(m.screen, "OPLL 7C/7D    OPLL      Slot 00"));
+                assert(strstr(m.screen, "OPLL FM-PAC   PAC2OPLL  Slot 81"));
+                assert(strstr(m.screen, "OPLL FM-PAC   PAC2OPLL  Slot 85"));
+                assert(m.gates[0] == 0x11 && m.gates[1] == 0x10);
+            }
+            if (scenario >= VGM_OPM) {
+                assert(!m.cart_bank_open && !m.cart_scci);
+                assert(strstr(m.screen, scenario == VGM_OPM && scan == BULK_SCAN ? "VGM OK. Writes (hex): 0003" :
+                                        scenario == VGM_OPM ? "OPM timer ok  Idle/On/Off 00 02 00" :
+                                        scenario == VGM_OPNB ? "OPNB compatible  ID/5A/A5 01 5A A5" :
+                                        scenario == VGM_SCCI ? "SCC-I mode ok  Saved/5A/A5 00 5A A5" :
+                                                               "SCC mode ok  Saved/5A/A5 00 5A A5"));
+            }
+        } else if (scenario == VGM_CLEAN) {
+            assert(m.finished == 1 && m.requested == 7 && m.received == 6 && m.writes == 7 && m.first_writes == 6);
+            for (unsigned i = 0; i < sizeof layered / sizeof layered[0]; ++i) {
+                assert(m.timed_writes[i].target == layered[i].target && m.timed_writes[i].reg == layered[i].reg);
+                assert(m.timed_writes[i].value == (i ? layered[i].value : 0x7e));
+            }
+            assert(strstr(m.screen, "VGM OK. Writes (hex): 0007"));
+        } else if (scenario == VGM_BUSY) {
+            assert(m.finished == 0 && m.busy_timeouts == 1 && m.writes == 3 && m.received == 2);
+            assert(strstr(m.screen, "OPNA BUSY timeout. Writes (hex): 0003"));
+        } else if (scenario == VGM_BAD_TAIL) {
+            assert(m.finished == 0 && m.bad_frames == 1 && m.received == 0);
+            assert(strstr(m.screen, "VGM frame error. Writes (hex): 0000"));
+        } else {
+            assert(m.finished == 0 && m.aborted == 1 && m.writes == 0);
+            assert(strstr(m.screen, "VGM stopped. Writes (hex): 0000"));
+        }
+    } else if (scenario >= USB_CLEAN) {
+        assert(m.psg[7] == 0x40);
+        if (scenario == USB_CLEAN) {
+            assert(m.finished == 1 && m.requested == 3 && m.received == 2 && m.writes == 35);
+            assert(strstr(m.screen, "USB OK. PSG writes (hex): 0023"));
+        } else if (scenario == USB_CORRUPT) {
+            assert(m.finished == 0 && m.aborted == 1 && m.received == 1 && m.writes == 32);
+            assert(strstr(m.screen, "Bad USB frame. PSG writes (hex): 0020"));
+        } else {
+            assert(m.finished == 0 && m.aborted == 1 && m.received == 0 && m.writes == 0);
+            assert(strstr(m.screen, "USB not ready. PSG writes (hex): 0000"));
+        }
+    } else {
+        assert(m.writes == 0 && m.finished == 0);
+        assert(m.aborted == (scenario == EMPTY_FIFO));
+        assert(strstr(m.screen, scenario == LEGACY ? "ID 96 OK. Batch signature was 85" :
+                                scenario == ABSENT ? "ID failed. Expected 96; got FF" : "FIFO marker timeout"));
+    }
+    printf("scenario %d OK: %u writes, read %u T, write phase %u T\n",
+           scenario, m.writes, m.read_cycles, m.psg_cycles);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    uint8_t rom[16384];
+    FILE *file = fopen(argv[1], "rb");
+    assert(file && fread(rom, 1, sizeof rom, file) == sizeof rom && fgetc(file) == EOF);
+    fclose(file);
+    assert(rom[0] == 'A' && rom[1] == 'B');
+    for (enum Scenario s = CLEAN; s <= VGM_OPNB; ++s) run(rom, s, NO_SCAN);
+    for (enum Scan s = SCAN_MOON; s <= CORE_SCAN; ++s) run(rom, CLEAN, s);
+    run(rom, ABSENT, SCAN_DUAL_OPN);
+    run(rom, VGM_LONG, NO_SCAN);
+    run(rom, VGM_OPM, BULK_SCAN);
+}
