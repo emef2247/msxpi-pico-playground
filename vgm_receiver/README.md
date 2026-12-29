@@ -130,9 +130,11 @@ py vgm_receiver/tools/send_psg_usb.py COM5 --input psg.txt
 
 ## VGM Station と組み合わせる
 
-VGM Station 0.2.7 では、ファームウェア 1.2.1（配布ファイル `VGMSTRM2.UF2`）と `MXPISCN9.ROM` を使います。ROM 起動後に **B → Y** で走査すると、SFG が 1 台だけ見つかりタイマーが応答した場合に OPM スロットを使えるようになります。複数の SFG がある場合は **S → O** で指定します。OPLL の準備には **L** または **B → Y** を使います。
+VGM Station 0.2.10 では、ファームウェア 1.2.2（配布ファイル `VGMSTRM3.UF2`）と `VGMPLAY1.ROM` を使います。ROM 起動後に **B → Y** で走査すると、SFG が 1 台だけ見つかりタイマーが応答した場合に OPM スロットを使えるようになります。複数の SFG がある場合は **S → O** で指定します。OPLL の準備には **L** または **B → Y** を使います。1 曲が終わると受信メニューに戻るので、次の曲でも設定を保ったまま **P** で再生できます。
 
 MSXpi を MSX に装着して使用するときは、USB の VBUS（5 V）だけを遮断し、D+・D−・GND を通すパワーブロッカーを使用します。 [PortaPow USB Power Blocker](https://portablepowersupplies.co.uk/product/usb-power-blocker)
+
+USB の `LTRACE <ticket> <cursor>` は、VGM 上の予定時刻の 1 秒区間ごとの書き込み・遅延集計を返します。各区間にはチップ別の完了件数と最大遅延が入ります。ホストが読み出しより遅れた場合は `trace_lost` で未取得の区間数を返します。
 
 ## 実装とビルド
 
@@ -151,7 +153,7 @@ Z80 側には SDCC の `sdasz80`、`sdldz80`、`makebin` が必要です。ROM �
 
 ```sh
 cc -Wall -Wextra -Werror vgm_receiver/tests/rom_test.c -lz80ex -o /tmp/psg-batch-rom-test
-/tmp/psg-batch-rom-test vgm_receiver/z80/build/mxpiscn9.rom
+/tmp/psg-batch-rom-test vgm_receiver/z80/build/vgmplay1.rom
 cc -Wall -Wextra -Werror vgm_receiver/tests/usb_queue_test.c vgm_receiver/src/usb_queue.c -o /tmp/psg-usb-queue-test
 /tmp/psg-usb-queue-test
 cc -Wall -Wextra -Werror vgm_receiver/tests/timed_psg_test.c vgm_receiver/src/timed_psg.c vgm_receiver/src/usb_queue.c -o /tmp/timed-psg-test

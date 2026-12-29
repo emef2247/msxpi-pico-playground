@@ -438,6 +438,9 @@ usb_abort:
         ld a,#0x15
         out (#0x43),a
 usb_result:
+        call usb_print_result
+        jp show_exit
+usb_print_result:
         xor a
         out (#0x40),a
         push hl
@@ -449,7 +452,7 @@ usb_result:
         call puts
         ld hl,(UTOTAL)
         call hex16
-        jp show_exit
+        ret
 
 usb_save_psg:
         ld hl,#UREGS
@@ -973,7 +976,10 @@ timed_result:
         push hl
         call timed_silence_fm
         pop hl
-        jp usb_result
+        call usb_print_result
+        ld a,#0x69
+        out (#0x40),a
+        jp show_menu
 
 leave_menu:
         xor a
@@ -2558,7 +2564,7 @@ banner:  .ascii "MSXpi VGM Receiver by EMEF2247"
          .db 13,10
          .ascii "Special thanks to ITOKEN"
          .db 13,10
-         .ascii "Scan build: MXPISCN9.ROM"
+         .ascii "Scan build: VGMPLAY1.ROM"
          .db 13,10
          .db 13,10,0
 menu_text:

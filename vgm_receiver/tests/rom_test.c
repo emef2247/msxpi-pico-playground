@@ -70,7 +70,9 @@ typedef struct {
     bool inventory_active;
     SoundWrite timed_writes[12];
     enum Scenario scenario;
-    char screen[2048];
+    char screen[4096];
+    bool repeat;
+    unsigned repeated;
     size_t screen_len;
 } Machine;
 
@@ -122,6 +124,14 @@ static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, vo
                 key = "21Y"[m->keys - 2];
             if (m->scan == CORE_SCAN && m->keys < 4) key = "K1BY"[m->keys];
             ++m->keys;
+        }
+        if (m->scenario>=VGM_CLEAN && (m->finished || m->aborted || m->bad_frames || m->busy_timeouts)) {
+            key=27;
+            if (m->repeat && m->finished && !m->repeated) {
+                ++m->repeated;
+                m->requested=m->received=m->writes=m->finished=m->first_writes=0;
+                key='P';
+            }
         }
         z80ex_set_reg(cpu, regAF, key << 8);
     }
@@ -482,8 +492,8 @@ static Z80EX_BYTE interrupt_bus(Z80EX_CONTEXT *cpu, void *arg) {
     return 0xff; // RST 38h (IM0).
 }
 
-static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
-    Machine m = {.scenario = scenario, .scan = scan, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
+static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan, bool repeat) {
+    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
     memcpy(m.mem + 0x4000, rom, 16384);
     m.mem[0x141] = 0x3e; m.mem[0x142] = scenario == NO_V_KEY ? 8 : 0; m.mem[0x143] = 0xc9;
     m.mem[0x38] = 0xfb; m.mem[0x39] = 0xc9; // EI; RET.
@@ -503,6 +513,11 @@ static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
     }
     assert(z80ex_get_reg(cpu, regPC) == 0x3000 && !m.selected);
     z80ex_destroy(cpu);
+    if (repeat) {
+        assert(m.repeated==1 && m.finished==1 && m.received==3 && m.writes==3);
+        assert(m.inventory_count==26 && m.mem[0xc3a0]==0x86);
+        puts("repeat playback: two OPM tracks finished with one scan");
+    }
     if (scenario == VGM_LONG) {
         assert(m.finished == 1 && m.received == LONG_FRAMES && m.writes == LONG_FRAMES * LONG_WRITES_PER_FRAME);
         assert(m.first_writes == LONG_FRAMES && !m.aborted && !m.bad_frames);
@@ -514,7 +529,7 @@ static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
         assert(strstr(m.screen, "MSXpi hardware design by Piigaa\r\n"
                       "Special thanks to Niga\r\n"
                       "Special thanks to ITOKEN\r\n"
-                      "Scan build: MXPISCN9.ROM\r\n"));
+                      "Scan build: VGMPLAY1.ROM\r\n"));
     }
     if (scan) {
         if (scan != ASSIGN_AUDIO) assert(strstr(m.screen, "Check that I/O ports do not overlap."));
@@ -646,6 +661,10 @@ static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
            scenario, m.writes, m.read_cycles, m.psg_cycles);
 }
 
+static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
+    run_case(rom,scenario,scan,false);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     uint8_t rom[16384];
@@ -658,4 +677,5 @@ int main(int argc, char **argv) {
     run(rom, ABSENT, SCAN_DUAL_OPN);
     run(rom, VGM_LONG, NO_SCAN);
     run(rom, VGM_OPM, BULK_SCAN);
+    run_case(rom,VGM_OPM,BULK_SCAN,true);
 }

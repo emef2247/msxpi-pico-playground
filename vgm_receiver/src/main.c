@@ -54,6 +54,16 @@ typedef struct {
 } Report;
 
 static Report published;
+enum { TRACE_BINS = 32, TRACE_US = 1000000 };
+typedef struct {
+    uint32_t second, max_first[CHIP_COUNT], max_done[CHIP_COUNT];
+    unsigned writes[CHIP_COUNT], late[CHIP_COUNT];
+    unsigned blocks;
+} TraceBin;
+static TraceBin trace_bins[TRACE_BINS];
+static unsigned trace_next;
+static uint32_t trace_ticket;
+
 enum { SCAN_BEGIN = 0x1b, SCAN_BYTES = 25 };
 static uint8_t inventory[SCAN_BYTES];
 static bool scan_ready;
@@ -177,11 +187,33 @@ static void publish(const Report *report) {
     critical_section_exit(&report_lock);
 }
 
+static void trace_flush(TraceBin *bin) {
+    if (!bin->blocks) return;
+    critical_section_enter_blocking(&report_lock);
+    trace_bins[trace_next++ % TRACE_BINS] = *bin;
+    critical_section_exit(&report_lock);
+    *bin = (TraceBin){0};
+}
+
+static void trace_ack(TraceBin *bin, const TimedFrame *frame, uint32_t first, uint32_t done) {
+    const uint32_t second = frame->due / TRACE_US;
+    if (bin->blocks && bin->second != second) trace_flush(bin);
+    bin->second = second;
+    const unsigned chip = frame->chip;
+    ++bin->blocks;
+    bin->writes[chip] += frame->writes;
+    bin->late[chip] += first > 250;
+    if (first > bin->max_first[chip]) bin->max_first[chip] = first;
+    if (done > bin->max_done[chip]) bin->max_done[chip] = done;
+}
+
 static void bus_worker(void) {
     Report report = {.expected_blocks = BLOCKS};
     enum {IDLE, REQUESTED, READING, WRITING, END_SENT, TIMED_SETUP, TIMED_WAIT, TIMED_FIRST, TIMED_STOP} stage = IDLE;
     uint32_t session_at = 0, started = 0, read_at = 0, epoch = 0, next_queue_check = 0;
     TimedFrame frame = {0};
+    TraceBin trace = {0};
+    uint32_t trace_first = 0;
     uint8_t metadata[] = {PSG_FRAME_MARKER, 0, 0x5a};
     bool session = false;
     unsigned scan_count = SCAN_BYTES + 1;
@@ -206,6 +238,7 @@ static void bus_worker(void) {
                     release_reader();
                     if (session && report.usb) release_upload();
                     if (session && report.timed) {
+                        trace_flush(&trace);
                         release_timeline(&report);
                         report.aborted = true;
                         report.session_us = now - session_at;
@@ -250,13 +283,23 @@ static void bus_worker(void) {
                     memset(report.chips, 0, sizeof report.chips);
                     session = report.timed ? take_timeline(&report) : !report.usb || take_upload(&report);
                     frame.writes = 0;
+                    if (report.timed && session) {
+                        trace = (TraceBin){0};
+                        critical_section_enter_blocking(&report_lock);
+                        trace_next = 0;
+                        trace_ticket = report.upload_id;
+                        critical_section_exit(&report_lock);
+                    }
                 } else if (data == ABORT || (report.timed && (data == BAD_FRAME || data == BUSY_TIMEOUT || data == SETUP_REQUIRED))) {
                     release_reader();
                     select_reader();
                     report.aborted = true;
                     if (session) report.session_us = now - session_at;
                     if (session && report.usb) release_upload();
-                    if (session && report.timed) release_timeline(&report);
+                    if (session && report.timed) {
+                        trace_flush(&trace);
+                        release_timeline(&report);
+                    }
                     if (data == SETUP_REQUIRED) report.setup_required = true;
                     else if (data == BAD_FRAME) {
                         ++report.frame_errors;
@@ -295,6 +338,7 @@ static void bus_worker(void) {
                             report.onset_at[frame.chip] = now - epoch;
                             report.onset_seen |= 1u << frame.chip;
                         }
+                        trace_first = delay;
                         if (delay > report.max_first_us) report.max_first_us = delay;
                         if (delay > chip->max_first_us) chip->max_first_us = delay;
                         if (delay > 250) {
@@ -313,6 +357,7 @@ static void bus_worker(void) {
                             release_reader();
                             select_reader();
                         } else {
+                            trace_ack(&trace, &frame, trace_first, delay);
                             report.acknowledged += frame.writes;
                             if (report.streaming) {
                                 critical_section_enter_blocking(&upload_lock);
@@ -336,6 +381,7 @@ static void bus_worker(void) {
                         report.finished = !report.pending && !report.errors &&
                                           report.acknowledged == report.usb_records;
                         report.session_us = now - epoch;
+                        trace_flush(&trace);
                         release_timeline(&report);
                         session = false;
                         stage = IDLE;
@@ -490,10 +536,33 @@ static void show_report(void) {
         printf("total INIR=%" PRIu32 " us PSG=%" PRIu32 " us\n", read_total, write_total);
 }
 
+static void show_trace(uint32_t ticket, unsigned requested) {
+    TraceBin bin;
+    critical_section_enter_blocking(&report_lock);
+    const unsigned next = trace_next;
+    const unsigned oldest = next > TRACE_BINS ? next - TRACE_BINS : 0;
+    const unsigned index = requested < oldest ? oldest : requested;
+    const bool available = ticket == trace_ticket && index < next;
+    if (available) bin = trace_bins[index % TRACE_BINS];
+    critical_section_exit(&report_lock);
+    if (!available) {
+        puts("OK LTRACE WAIT");
+        return;
+    }
+    printf("OK LTRACE %u window=%" PRIu32 "-%" PRIu32 "s blocks=%u trace_lost=%u",
+           index + 1, bin.second, bin.second + 1, bin.blocks, index - requested);
+    static const char *const names[] = {"PSG", "OPL3", "OPNA", "AUDIO-C0", "AUDIO-C2", "OPLL", "OPN-or-slot", "OPL3-AUDIO"};
+    for (unsigned i = 0; i < CHIP_COUNT; ++i)
+        if (bin.writes[i])
+            printf(" %s[writes=%u,late250=%u,first_us=%" PRIu32 ",block_us=%" PRIu32 "]",
+                   names[i], bin.writes[i], bin.late[i], bin.max_first[i], bin.max_done[i]);
+    putchar('\n');
+}
+
 static bool timing_command(const char *line, size_t length) {
     if (length < 4 || line[0] != 'L') return false;
     if (length == 5 && !memcmp(line, "LINFO", 5)) {
-        puts("OK LINFO SCAN7 STREAM1 SETUP1");
+        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1");
         return true;
     }
     if (length == 5 && !memcmp(line, "LSCAN", 5)) {
@@ -515,6 +584,18 @@ static bool timing_command(const char *line, size_t length) {
             for (unsigned i = 0; i < SCAN_BYTES; ++i) printf("%02x", snapshot[i]);
             putchar('\n');
         }
+        return true;
+    }
+    if (length >= 10 && !memcmp(line, "LTRACE ", 7)) {
+        char *tail;
+        const char *ticket_text = line + 7;
+        const unsigned long ticket = strtoul(ticket_text, &tail, 10);
+        const char *cursor_text = *tail == ' ' ? tail + 1 : "";
+        const unsigned long cursor = strtoul(cursor_text, &tail, 10);
+        if (ticket_text[0] >= '0' && ticket_text[0] <= '9' &&
+            cursor_text[0] >= '0' && cursor_text[0] <= '9' && tail == line + length)
+            show_trace((uint32_t)ticket, (unsigned)cursor);
+        else puts("ERR invalid LTRACE");
         return true;
     }
     const bool streaming = length >= 8 && !memcmp(line, "LSTREAM ", 8);
