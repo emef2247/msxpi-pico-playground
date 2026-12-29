@@ -1,0 +1,82 @@
+; Original MSXpi pin map. A0..A15=0..15, D0..D7=16..23.
+; PIO0 responds only while selected. IRQ cycles and all other ports pass through.
+.program batch_read
+.side_set 1 opt
+    pull block
+    mov isr, osr            ; constant ID and extension signature
+.wrap_target
+    wait 0 gpio 24          ; /RD
+    jmp pin release         ; /IORQ high: memory read
+    mov osr, pins
+    out null, 2
+    out y, 6
+    set x, 16
+    jmp x!=y release        ; outside 40h..43h
+    mov osr, pins
+    out y, 2
+    jmp !y id
+    jmp y-- select
+select:
+    jmp !y signature
+    jmp y-- data_or_ignore
+data_or_ignore:
+    jmp y-- release         ; 43h: write-only
+    set x, 0
+    pull noblock            ; DMA byte, or zero when FIFO is empty
+    jmp drive
+signature:
+    mov osr, isr
+    out null, 8
+    jmp drive
+id:
+    mov osr, isr
+drive:
+    out pins, 8
+    mov osr, !null
+    out pindirs, 8 side 0    ; /BUSDIR asserted only during our I/O read
+    mov osr, null
+    wait 1 gpio 24
+    out pindirs, 8 side 1
+release:
+    wait 1 gpio 24
+.wrap
+
+; Passive probe observer. This shows the read reached the Pico, not what
+; the Z80 sampled. Never drives /BUSDIR or D0..D7.
+.program batch_probe
+.wrap_target
+    wait 0 gpio 24
+    jmp pin probe_done
+    mov osr, pins
+    out null, 1
+    out y, 5
+    jmp y-- probe_done
+    out y, 2
+    set x, 1
+    jmp x!=y probe_done     ; 40h or 41h
+    mov isr, pins
+    push noblock
+probe_done:
+    wait 1 gpio 24
+.wrap
+
+.program batch_control
+.wrap_target
+    wait 0 gpio 25          ; /WR
+    jmp pin finished        ; /IORQ high: memory write
+    mov osr, pins
+    out null, 2
+    out y, 6
+    set x, 16
+    jmp x!=y finished
+    mov osr, pins
+    out y, 2
+    jmp !y capture
+    set x, 3
+    jmp x!=y finished
+capture:
+    mov isr, pins           ; sample data after the address decode
+    push noblock
+finished:
+    wait 1 gpio 25
+.wrap
