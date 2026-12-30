@@ -55,7 +55,8 @@ typedef struct {
     unsigned selected, requested, received, next, writes, aborted, finished;
     unsigned phase, cycles, at, read_cycles, psg_cycles, frame_size;
     unsigned ready_at, first_writes, bad_frames;
-    unsigned busy_timeouts;
+    unsigned busy_timeouts, profile_bytes, profile_retries, profile_headers, profile_acks, profile_polls;
+    bool profile, profile_select;
     enum Scan scan;
     unsigned keys, scan_accesses;
     OpnProbe opn[2];
@@ -231,7 +232,10 @@ static Z80EX_BYTE port_read(Z80EX_CONTEXT *cpu, Z80EX_WORD port, void *arg) {
     switch (port & 0xff) {
         case 0x40: return m->selected && m->scenario != ABSENT ? 0x96 : 0xff;
         case 0x41: return m->scenario == LEGACY ? 0x85 : 0xb8;
-        case 0x14: return (m->scenario == VGM_BUSY && m->phase == 2 && m->requested == 3) ? 0x80 : 0;
+        case 0x14:
+            if (m->profile && m->phase == 2 && (m->requested == 3 || m->requested == 5))
+                return ++m->profile_polls <= 2 ? 0x80 : 0;
+            return (m->scenario == VGM_BUSY && m->phase == 2 && m->requested == 3) ? 0x80 : 0;
         case 0x16: return m->pcm_playing ? 0x20 : 0;
         case 0x7f:
             return opl_kind(m->scan, 2) == OPL4 && m->moon_mode == 3 && m->wave_reg == 2 ? 0x20 : 0xff;
@@ -322,7 +326,10 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
         return;
     }
     switch (port & 0xff) {
-        case 0x40: m->selected = val == 0x69; break;
+        case 0x40:
+            if (val == 0x6a) m->profile_select = true;
+            m->selected = val == 0x69;
+            break;
         case 0xa0: m->reg = val & 15; break;
         case 0x7c: m->opll_reg[0] = val; break;
         case 0x7d:
@@ -366,6 +373,12 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
         }
         case 0x43:
             assert(m->selected);
+            if (m->profile_bytes) {
+                if (m->profile_bytes == 2) m->profile_retries += val;
+                else m->profile_retries += val * 256u;
+                --m->profile_bytes;
+                break;
+            }
             if (m->inventory_active) {
                 m->inventory[m->inventory_count++]=val;
                 if (m->inventory_count==sizeof m->inventory) m->inventory_active=false;
@@ -409,7 +422,8 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                         m->frame[1] = m->scenario == VGM_STOP ? 0xff : n;
                         m->frame[2] = group;
                         if (n) {
-                            m->frame[3] = rows[start].target;
+                            m->frame[3] = rows[start].target | (m->profile && m->profile_select ? 0x80 : 0);
+                            m->profile_polls = 0;
                             for (unsigned i = 0; i < n; ++i) {
                                 const SoundWrite row = rows[start + i];
                                 m->frame[4 + 2*i] = row.reg;
@@ -459,6 +473,18 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                     assert(m->next == m->frame_size && m->phase == 1);
                     m->phase = 2; m->read_cycles += m->cycles - m->at; m->at = m->cycles;
                     break;
+                case 0x1e:
+                    assert(m->profile && m->next == 4);
+                    ++m->profile_headers;
+                    break;
+                case 0x1d:
+                    assert(m->profile && m->next == m->frame_size - 1);
+                    m->profile_bytes = 2;
+                    break;
+                case 0x1f:
+                    assert(m->profile && m->next == m->frame_size - 1);
+                    ++m->profile_acks;
+                    break;
                 case BLOCK_DONE:
                     assert(m->phase == 2);
                     m->phase = 0; m->psg_cycles += m->cycles - m->at; ++m->received;
@@ -492,8 +518,8 @@ static Z80EX_BYTE interrupt_bus(Z80EX_CONTEXT *cpu, void *arg) {
     return 0xff; // RST 38h (IM0).
 }
 
-static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan, bool repeat) {
-    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
+static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan, bool repeat, bool profile) {
+    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .profile = profile, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
     memcpy(m.mem + 0x4000, rom, 16384);
     m.mem[0x141] = 0x3e; m.mem[0x142] = scenario == NO_V_KEY ? 8 : 0; m.mem[0x143] = 0xc9;
     m.mem[0x38] = 0xfb; m.mem[0x39] = 0xc9; // EI; RET.
@@ -529,7 +555,7 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
         assert(strstr(m.screen, "MSXpi hardware design by Piigaa\r\n"
                       "Special thanks to Niga\r\n"
                       "Special thanks to ITOKEN\r\n"
-                      "Scan build: VGMPLAY1.ROM\r\n"));
+                      "Scan build: VGMPROF1.ROM\r\n"));
     }
     if (scan) {
         if (scan != ASSIGN_AUDIO) assert(strstr(m.screen, "Check that I/O ports do not overlap."));
@@ -629,6 +655,9 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
                 assert(m.timed_writes[i].value == (i ? layered[i].value : 0x7e));
             }
             assert(strstr(m.screen, "VGM OK. Writes (hex): 0007"));
+            assert(m.profile_headers == (profile ? 6u : 0u));
+            assert(m.profile_acks == m.profile_headers && m.profile_retries == (profile ? 4u : 0u));
+            if (profile) puts("Profiled writes and both OPNA retry counts verified");
         } else if (scenario == VGM_BUSY) {
             assert(m.finished == 0 && m.busy_timeouts == 1 && m.writes == 3 && m.received == 2);
             assert(strstr(m.screen, "OPNA BUSY timeout. Writes (hex): 0003"));
@@ -662,7 +691,7 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
 }
 
 static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
-    run_case(rom,scenario,scan,false);
+    run_case(rom,scenario,scan,false,false);
 }
 
 int main(int argc, char **argv) {
@@ -677,5 +706,6 @@ int main(int argc, char **argv) {
     run(rom, ABSENT, SCAN_DUAL_OPN);
     run(rom, VGM_LONG, NO_SCAN);
     run(rom, VGM_OPM, BULK_SCAN);
-    run_case(rom,VGM_OPM,BULK_SCAN,true);
+    run_case(rom,VGM_OPM,BULK_SCAN,true,false);
+    run_case(rom,VGM_CLEAN,NO_SCAN,false,true);
 }

@@ -22,7 +22,8 @@ enum {
     SESSION = 0x01, USB_SESSION = 0x02, VGM_SESSION = 0x03, REQUEST = 0x10,
     BEGIN = 0x11, READ_DONE = 0x12, BLOCK_DONE = 0x13, FINISH = 0x14, ABORT = 0x15,
     FIRST_WRITE = 0x16, BAD_FRAME = 0x17, VGM_INFO = 0x18, VGM_START = 0x19, BUSY_TIMEOUT = 0x1a,
-    SETUP_REQUIRED = 0x1c,
+    SETUP_REQUIRED = 0x1c, PROFILE_DATA = 0x1d, PROFILE_HEADER = 0x1e, PROFILE_ACK = 0x1f,
+    PROFILE_SELECT = 0x6a, PROFILE_PERIOD = 16,
     BLOCKS = PSG_BLOCKS, RECORDS = PSG_RECORDS, RECORD_BYTES = PSG_RECORD_BYTES
 };
 enum { READ_SM = 0, CONTROL_SM = 0, PROBE_SM = 1 };
@@ -63,6 +64,18 @@ typedef struct {
 static TraceBin trace_bins[TRACE_BINS];
 static unsigned trace_next;
 static uint32_t trace_ticket;
+typedef struct {
+    uint32_t start_ms, end_ms;
+} ProfileRange;
+typedef struct {
+    unsigned samples, read_ops, opna_writes, retries;
+    uint32_t header_total, header_max, payload_total, payload_max, ack_total, ack_max;
+} ProfileChip;
+enum { PROFILE_RANGES = 2 };
+static ProfileRange profile_ranges[PROFILE_RANGES];
+static ProfileChip profile_totals[PROFILE_RANGES][CHIP_COUNT];
+static uint32_t profile_ticket, profile_request_ticket;
+static bool profile_supported;
 
 enum { SCAN_BEGIN = 0x1b, SCAN_BYTES = 25 };
 static uint8_t inventory[SCAN_BYTES];
@@ -215,7 +228,12 @@ static void bus_worker(void) {
     TraceBin trace = {0};
     uint32_t trace_first = 0;
     uint8_t metadata[] = {PSG_FRAME_MARKER, 0, 0x5a};
-    bool session = false;
+    bool session = false, profile_select = false, profile_rom = false, profile_active = false;
+    ProfileRange ranges[PROFILE_RANGES] = {0};
+    unsigned seen[PROFILE_RANGES][CHIP_COUNT] = {{0}};
+    int profile_range = -1;
+    unsigned profile_bytes = 0, profile_retries = 0;
+    uint32_t profile_sent_at = 0, profile_header_us = 0, profile_payload_us = 0, profile_ack_at = 0;
     unsigned scan_count = SCAN_BYTES + 1;
     uint8_t scan[SCAN_BYTES];
     uint32_t scan_started = 0;
@@ -227,6 +245,8 @@ static void bus_worker(void) {
             const uint8_t port = sample, data = sample >> PIN_DATA;
             changed = true;
             if (port == PORT_SELECT) {
+                if (data == DEVICE_ID && !report.selected) profile_rom = profile_select;
+                profile_select = data == PROFILE_SELECT;
                 report.last_select = data;
                 ++report.selects;
                 if (data == DEVICE_ID) ++report.select69;
@@ -248,6 +268,12 @@ static void bus_worker(void) {
                     stage = IDLE;
                 }
             } else if (report.selected) {
+                if (profile_bytes && report.timed && session && stage == WRITING) {
+                    if (profile_bytes == 2) profile_retries = data;
+                    else profile_retries |= (unsigned)data << 8;
+                    --profile_bytes;
+                    continue;
+                }
                 if (scan_count <= SCAN_BYTES && now - scan_started > 2000000)
                     scan_count = SCAN_BYTES + 1;
                 if (scan_count < SCAN_BYTES) {
@@ -288,6 +314,19 @@ static void bus_worker(void) {
                         critical_section_enter_blocking(&report_lock);
                         trace_next = 0;
                         trace_ticket = report.upload_id;
+                        critical_section_exit(&report_lock);
+                        critical_section_enter_blocking(&upload_lock);
+                        const bool requested = profile_request_ticket == report.upload_id;
+                        if (requested) memcpy(ranges, profile_ranges, sizeof ranges);
+                        critical_section_exit(&upload_lock);
+                        profile_active = requested && profile_rom;
+                        memset(seen, 0, sizeof seen);
+                        profile_range = -1;
+                        profile_bytes = 0;
+                        critical_section_enter_blocking(&report_lock);
+                        memset(profile_totals, 0, sizeof profile_totals);
+                        profile_ticket = requested ? report.upload_id : 0;
+                        profile_supported = profile_active;
                         critical_section_exit(&report_lock);
                     }
                 } else if (data == ABORT || (report.timed && (data == BAD_FRAME || data == BUSY_TIMEOUT || data == SETUP_REQUIRED))) {
@@ -331,6 +370,13 @@ static void bus_worker(void) {
                         frame.size = 0;
                         next_queue_check = now;
                         stage = TIMED_WAIT;
+                    } else if (profile_range >= 0 && data == PROFILE_HEADER && stage == TIMED_FIRST) {
+                        profile_header_us = now - profile_sent_at;
+                    } else if (profile_range >= 0 && data == PROFILE_DATA && stage == WRITING) {
+                        profile_payload_us = now - profile_sent_at - profile_header_us;
+                        profile_bytes = 2;
+                    } else if (profile_range >= 0 && data == PROFILE_ACK && stage == WRITING) {
+                        profile_ack_at = now;
                     } else if (session && data == FIRST_WRITE && stage == TIMED_FIRST) {
                         const uint32_t delay = now - (epoch + frame.due);
                         ChipReport *chip = &report.chips[frame.chip];
@@ -358,6 +404,24 @@ static void bus_worker(void) {
                             select_reader();
                         } else {
                             trace_ack(&trace, &frame, trace_first, delay);
+                            if (profile_range >= 0 && profile_ack_at) {
+                                const uint32_t ack_us = now - profile_ack_at;
+                                critical_section_enter_blocking(&report_lock);
+                                ProfileChip *p = &profile_totals[profile_range][frame.chip];
+                                ++p->samples;
+                                p->read_ops += 4 + 2 * frame.writes; // marker through payload; trailer belongs to ACK
+                                p->header_total += profile_header_us;
+                                if (profile_header_us > p->header_max) p->header_max = profile_header_us;
+                                p->payload_total += profile_payload_us;
+                                if (profile_payload_us > p->payload_max) p->payload_max = profile_payload_us;
+                                p->ack_total += ack_us;
+                                if (ack_us > p->ack_max) p->ack_max = ack_us;
+                                if (frame.chip == CHIP_OPNA) {
+                                    p->opna_writes += frame.writes;
+                                    p->retries += profile_retries;
+                                }
+                                critical_section_exit(&report_lock);
+                            }
                             report.acknowledged += frame.writes;
                             if (report.streaming) {
                                 critical_section_enter_blocking(&upload_lock);
@@ -449,6 +513,22 @@ static void bus_worker(void) {
                 stage = TIMED_STOP;
                 changed = true;
             } else if (frame.size && timed_due(time_us_32(), epoch, frame.due)) {
+                profile_range = -1;
+                if (profile_active && frame.writes) {
+                    const uint32_t due_ms = frame.due / 1000;
+                    for (unsigned i = 0; i < PROFILE_RANGES; ++i) {
+                        if (due_ms < ranges[i].start_ms || due_ms >= ranges[i].end_ms) continue;
+                        unsigned *count = &seen[i][frame.chip];
+                        if ((*count)++ % PROFILE_PERIOD == 0) {
+                            profile_range = (int)i;
+                            frame.bytes[3] |= 0x80;
+                            profile_ack_at = profile_header_us = profile_payload_us = 0;
+                            profile_retries = 0;
+                            profile_sent_at = time_us_32();
+                        }
+                        break;
+                    }
+                }
                 send_frame(frame.bytes, frame.size);
                 report.sent += frame.writes;
                 if (frame.writes) report.chips[frame.chip].sent += frame.writes;
@@ -562,7 +642,7 @@ static void show_trace(uint32_t ticket, unsigned requested) {
 static bool timing_command(const char *line, size_t length) {
     if (length < 4 || line[0] != 'L') return false;
     if (length == 5 && !memcmp(line, "LINFO", 5)) {
-        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1");
+        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1 PROFILE1");
         return true;
     }
     if (length == 5 && !memcmp(line, "LSCAN", 5)) {
@@ -598,6 +678,59 @@ static bool timing_command(const char *line, size_t length) {
         else puts("ERR invalid LTRACE");
         return true;
     }
+    if (length >= 7 && !memcmp(line, "LPROF ", 6)) {
+        uint32_t ticket, start0, end0, start1, end1;
+        int used = 0;
+        if (sscanf(line + 6, "%" SCNu32 " %" SCNu32 " %" SCNu32 " %" SCNu32 " %" SCNu32 "%n",
+                   &ticket, &start0, &end0, &start1, &end1, &used) != 5 ||
+            used != (int)length - 6 || start0 >= end0 ||
+            end0 > TIMED_MAX_DURATION_US / 1000 ||
+            ((start1 || end1) && (start1 >= end1 || end0 > start1 || end1 > TIMED_MAX_DURATION_US / 1000))) {
+            puts("ERR invalid LPROF ranges");
+            return true;
+        }
+        critical_section_enter_blocking(&upload_lock);
+        const bool ready = track_state == TRACK_LOADING && ticket == timeline.ticket;
+        if (ready) {
+            profile_ranges[0] = (ProfileRange){start0, end0};
+            profile_ranges[1] = (ProfileRange){start1, end1};
+            profile_request_ticket = ticket;
+        }
+        critical_section_exit(&upload_lock);
+        puts(ready ? "OK LPROF" : "ERR LPROF requires the loading ticket");
+        return true;
+    }
+    if (length >= 9 && !memcmp(line, "LPROF? ", 7)) {
+        uint32_t ticket;
+        unsigned index;
+        int used = 0;
+        if (sscanf(line + 7, "%" SCNu32 " %u%n", &ticket, &index, &used) != 2 ||
+            used != (int)length - 7 || index >= PROFILE_RANGES * CHIP_COUNT) {
+            puts("ERR invalid LPROF query");
+            return true;
+        }
+        const unsigned range = index / CHIP_COUNT, chip = index % CHIP_COUNT;
+        critical_section_enter_blocking(&report_lock);
+        const bool available = ticket == profile_ticket;
+        const bool rom = profile_supported;
+        const ProfileChip p = profile_totals[range][chip];
+        critical_section_exit(&report_lock);
+        if (!available || !rom || !p.samples) {
+            puts(!available ? "OK LPROF WAIT" : !rom ? "OK LPROF ROM_REQUIRED" : "OK LPROF EMPTY");
+            return true;
+        }
+        const uint32_t read_t = 11 * p.read_ops;
+        const uint32_t opna_wait_t = 50 * p.opna_writes + 36 * p.retries;
+        const char *const names[] = {"PSG", "OPL3", "OPNA", "AUDIO-C0", "AUDIO-C2", "OPLL", "OPN-or-slot", "OPL3-AUDIO"};
+        printf("OK LPROF range=%u chip=%s samples=%u fifo_reads=%u fifo_read_t=%" PRIu32
+               " header_total_us=%" PRIu32 " header_max_us=%" PRIu32
+               " payload_total_us=%" PRIu32 " payload_max_us=%" PRIu32 " ack_total_us=%" PRIu32
+               " ack_max_us=%" PRIu32 " opna_writes=%u busy_retries=%u opna_wait_t=%" PRIu32 "\n",
+               range + 1, names[chip], p.samples, p.read_ops, read_t, p.header_total, p.header_max,
+               p.payload_total, p.payload_max,
+               p.ack_total, p.ack_max, p.opna_writes, p.retries, opna_wait_t);
+        return true;
+    }
     const bool streaming = length >= 8 && !memcmp(line, "LSTREAM ", 8);
     if (streaming || (length >= 9 && !memcmp(line, "LBEGIN ", 7))) {
         char *tail;
@@ -629,6 +762,7 @@ static bool timing_command(const char *line, size_t length) {
             stream_errors = 0;
             memset(timeline.counts, 0, sizeof timeline.counts);
             timeline.ticket = ++track_id;
+            profile_request_ticket = 0;
             track_state = TRACK_LOADING;
         }
         critical_section_exit(&upload_lock);

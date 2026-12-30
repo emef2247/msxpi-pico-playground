@@ -130,7 +130,7 @@ py vgm_receiver/tools/send_psg_usb.py COM5 --input psg.txt
 
 ## VGM Station と組み合わせる
 
-VGM Station 0.2.10 では、ファームウェア 1.2.2（配布ファイル `VGMSTRM3.UF2`）と `VGMPLAY1.ROM` を使います。ROM 起動後に **B → Y** で走査すると、SFG が 1 台だけ見つかりタイマーが応答した場合に OPM スロットを使えるようになります。複数の SFG がある場合は **S → O** で指定します。OPLL の準備には **L** または **B → Y** を使います。1 曲が終わると受信メニューに戻るので、次の曲でも設定を保ったまま **P** で再生できます。
+VGM Station 0.2.13 では、ファームウェア 1.2.3 と ROM を `VGMPROF1.UF2` / `VGMPROF1.ROM` として配布します。ROM 起動後に **B → Y** で走査すると、SFG が 1 台だけ見つかりタイマーが応答した場合に OPM スロットを使えるようになります。複数の SFG がある場合は **S → O** で指定します。OPLL の準備には **L** または **B → Y** を使います。1 曲が終わると受信メニューに戻るので、次の曲でも設定を保ったまま **P** で再生できます。
 
 MSXpi を MSX に装着して使用するときは、USB の VBUS（5 V）だけを遮断し、D+・D−・GND を通すパワーブロッカーを使用します。 [PortaPow USB Power Blocker](https://portablepowersupplies.co.uk/product/usb-power-blocker)
 
@@ -153,10 +153,13 @@ Z80 側には SDCC の `sdasz80`、`sdldz80`、`makebin` が必要です。ROM �
 
 ```sh
 cc -Wall -Wextra -Werror vgm_receiver/tests/rom_test.c -lz80ex -o /tmp/psg-batch-rom-test
-/tmp/psg-batch-rom-test vgm_receiver/z80/build/vgmplay1.rom
+/tmp/psg-batch-rom-test vgm_receiver/z80/build/vgmprof1.rom
 cc -Wall -Wextra -Werror vgm_receiver/tests/usb_queue_test.c vgm_receiver/src/usb_queue.c -o /tmp/psg-usb-queue-test
 /tmp/psg-usb-queue-test
 cc -Wall -Wextra -Werror vgm_receiver/tests/timed_psg_test.c vgm_receiver/src/timed_psg.c vgm_receiver/src/usb_queue.c -o /tmp/timed-psg-test
 /tmp/timed-psg-test
 python3 -m unittest discover -s vgm_receiver/tests
 ```
+
+
+タイミング診断対応は `LINFO` の `PROFILE1` で確認できます。ロード中のチケットに `LPROF <ticket> <start-ms> <end-ms> <start2-ms> <end2-ms>` を送ると、予定時刻の指定範囲で各音源の16ブロックに1回だけ計測します。第2区間を省くときは最後を `0 0` にします。`LPROF? <ticket> <index>` の index は 0–15（2区間×8音源）です。ヘッダー取得・ペイロード区間・完了通知は Pico の µs タイマーで測り、FIFO の IN 命令と OPNA BUSY 待ちは Z80 の命令サイクルで集計します。ペイロード時間には音源書き込みも含まれます。

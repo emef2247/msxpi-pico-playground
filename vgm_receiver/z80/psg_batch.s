@@ -55,6 +55,8 @@ SCAN_BULK = 0xc385
 SCAN_DATA = 0xc386           ; five I/O results followed by 20 slot flags
 CORE_SLOT = 0xc39f           ; explicit SoundCoreSLOT override, FF if unset
 AUTO_OPM_SLOT = 0xc3a0       ; SFG scan: FF none, FE multiple
+PROFILE_ACTIVE = 0xc3a1
+PROFILE_RETRIES = 0xc3a2
 
 init:
         ld a,#5
@@ -490,7 +492,13 @@ timed_run:
         ld hl,#timed_playing
         call puts
         di
+        ; Announce support before the session. Older firmware just reselects.
+        ld a,#0x6a
+        out (#0x40),a
+        ld a,#0x69
+        out (#0x40),a
         xor a
+        ld (PROFILE_ACTIVE),a
         ld (USAVED),a
         ld (TMASK),a
         ld (UEXPECT),a
@@ -606,6 +614,7 @@ timed_header:
         or a
         jp z,timed_end
         in a,(#0x42)            ; fixed target port for this frame
+timed_dispatch:
         cp #7
         jr c,timed_regular_target
         cp #28
@@ -807,7 +816,7 @@ timed_slot_bad:
         jp timed_result
 timed_slot_frame:
         cp #36
-        jp nc,timed_bad
+        jp nc,timed_profile_target
         sub #32
         ld e,a
         ld d,#0
@@ -931,9 +940,12 @@ timed_value:
 timed_next:
         djnz timed_write
 timed_ack:
+        ld a,(PROFILE_ACTIVE)
+        or a
+        call nz,timed_profile_ack
         in a,(#0x42)
         cp #0x5a
-        jr nz,timed_bad
+        jp nz,timed_bad
         ld a,#0x13
         out (#0x43),a
         ld a,(UEXPECT)
@@ -946,6 +958,80 @@ timed_ack:
         add hl,de
         ld (UTOTAL),hl
         jp timed_request
+timed_profile_target:
+        sub #0x80
+        cp #36
+        jp nc,timed_bad
+        push af
+        ld a,#0x1e               ; header is in Z80 registers
+        out (#0x43),a
+        xor a
+        ld (PROFILE_RETRIES),a
+        ld (PROFILE_RETRIES+1),a
+        inc a
+        ld (PROFILE_ACTIVE),a
+        pop af
+        cp #3
+        jr z,timed_profile_opna
+        cp #4
+        jp nz,timed_dispatch
+timed_profile_opna:
+        ld c,#0x14
+        ld l,#0x20
+        cp #3
+        jr z,timed_profile_port
+        ld c,#0x16
+        ld l,#0x30
+timed_profile_port:
+        ld a,(UCOUNT)
+        ld b,a
+        ld e,#1
+timed_profile_fm:
+        call timed_wait_opna
+        jp c,timed_busy
+        ld a,#128
+        sub h
+        jr z,timed_profile_write
+        push de
+        push hl
+        ld e,a
+        ld d,#0
+        ld hl,(PROFILE_RETRIES)
+        add hl,de
+        ld (PROFILE_RETRIES),hl
+        pop hl
+        pop de
+timed_profile_write:
+        in a,(#0x42)
+        cp l
+        jp c,timed_bad
+        out (c),a
+        inc c
+        in a,(#0x42)
+        out (c),a
+        dec c
+        bit 0,e
+        jr z,timed_profile_next
+        dec e
+        ld a,#0x16
+        out (#0x43),a
+timed_profile_next:
+        djnz timed_profile_fm
+        jp timed_ack
+
+timed_profile_ack:
+        xor a
+        ld (PROFILE_ACTIVE),a
+        ld a,#0x1d
+        out (#0x43),a
+        ld a,(PROFILE_RETRIES)
+        out (#0x43),a
+        ld a,(PROFILE_RETRIES+1)
+        out (#0x43),a
+        ld a,#0x1f               ; immediately before checking the trailer and acknowledging
+        out (#0x43),a
+        ret
+
 timed_end:
         in a,(#0x42)
         cp #0x5a
@@ -2564,7 +2650,7 @@ banner:  .ascii "MSXpi VGM Receiver by EMEF2247"
          .db 13,10
          .ascii "Special thanks to ITOKEN"
          .db 13,10
-         .ascii "Scan build: VGMPLAY1.ROM"
+         .ascii "Scan build: VGMPROF1.ROM"
          .db 13,10
          .db 13,10,0
 menu_text:
