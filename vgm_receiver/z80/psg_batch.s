@@ -57,7 +57,6 @@ CORE_SLOT = 0xc39f           ; explicit SoundCoreSLOT override, FF if unset
 AUTO_OPM_SLOT = 0xc3a0       ; SFG scan: FF none, FE multiple
 PROFILE_ACTIVE = 0xc3a1
 PROFILE_RETRIES = 0xc3a2
-OPM_DIRECT = 0xc3a4
 OPM_PRIMARY = 0xc3a5
 OPM_SECONDARY = 0xc3a6
 OPM_TEMP_PRIMARY = 0xc3a7
@@ -65,6 +64,11 @@ AUTO_CAP = 0xc3a8
 AUTO_ENABLE = 0xc3a9
 SLOT_PLAY_ID = 0xc3aa
 AUTO_INVENTORY = 0xc3ab
+SCC_SCAN = 0xc3ac
+SCC_INDEX = 0xc3ad
+SCC_PAGE = 0xc3ae
+SCC_SLOTS = 0xc3b0              ; 20 slots, 10h SCC or 30h SCC-I
+SCC_USED = 0xc3c4               ; 20 slots, 43h SCC or 49h SCC-I
 
 init:
         ld a,#5
@@ -83,7 +87,12 @@ init:
         ld (OPLL_SCAN_DONE),a
         ld (SLOT_READY_MODE),a
         ld (SCAN_BULK),a
-        ld (OPM_DIRECT),a
+        ld (SCC_SCAN),a
+        ld hl,#SCC_SLOTS
+        ld (hl),a
+        ld de,#SCC_SLOTS+1
+        ld bc,#19
+        ldir
         ld (AUTO_CAP),a
         ld (AUTO_ENABLE),a
         ld (AUTO_INVENTORY),a
@@ -158,6 +167,8 @@ auto_receive_wait:
         ret z
         cp #0x42
         ret z
+        cp #0x47
+        ret z
         cp #0x50
         ret z
         dec de
@@ -177,6 +188,8 @@ choose_key:
         call auto_receive
         cp #0x42
         jp z,scan_automatic
+        cp #0x47
+        jp z,scan_automatic_scc
         cp #0x50
         jp z,timed_run
         cp #0x5a
@@ -212,8 +225,8 @@ choose_read:
         ld a,b
         cp #0x54
         jp z,auto_toggle
-        cp #0x46
-        jp z,opm_toggle
+        cp #0x47
+        jp z,scan_manual_scc
         cp #0x55
         jp z,usb_run
         cp #0x50
@@ -576,6 +589,11 @@ timed_run:
         ld (UTOTAL+1),a
         ld (OPLL_GATED),a
         ld (SLOT_PLAYING),a
+        ld hl,#SCC_USED
+        ld (hl),a
+        ld de,#SCC_USED+1
+        ld bc,#19
+        ldir
         ld hl,#OPN_USED
         ld (hl),a
         ld de,#OPLL_USED
@@ -885,8 +903,10 @@ timed_slot_bad:
         ld hl,#timed_slot_text
         jp timed_result
 timed_slot_frame:
-        cp #36
+        cp #76
         jp nc,timed_profile_target
+        cp #36
+        jp nc,timed_scc_frame
         sub #32
         ld e,a
         ld d,#0
@@ -917,7 +937,7 @@ timed_slot_selected:
         ld a,(SLOT_MODE)
         ld (SLOT_PLAYING),a
         cp #0x4f
-        jr z,timed_slot_prepare
+        jp z,timed_opm_direct
         cp #0x4e
         jr z,timed_slot_enable_opnb
         cp #0x49
@@ -940,11 +960,7 @@ timed_slot_enable:
 timed_slot_prepare:
         ld a,(SLOT_MODE)
         cp #0x4f
-        jr nz,timed_slot_legacy
-        ld a,(OPM_DIRECT)
-        or a
-        jp nz,timed_opm_direct
-timed_slot_legacy:
+        jp z,timed_opm_direct
         ld a,(UCOUNT)
         ld b,a
         ld c,#1
@@ -954,8 +970,6 @@ timed_slot_next:
         in a,(#0x42)
         ld e,a
         ld a,(SLOT_PLAYING)
-        cp #0x4f
-        jr z,timed_slot_opm_write
         cp #0x4e
         jr z,timed_slot_opnb_write
         ld h,#0xb8
@@ -965,10 +979,6 @@ timed_slot_next:
 timed_slot_scc_write:
         ld l,d
         call selected_write
-        jr timed_slot_written
-timed_slot_opm_write:
-        ld hl,#0x3ff0
-        call selected_pair
         jr timed_slot_written
 timed_slot_opnb_write:
         ld hl,#0x7c00
@@ -1093,6 +1103,130 @@ opm_restore_primary:
         ret
 
 timed_slot_kinds: .ascii "OCIN"
+; Address the physical slot directly in the protocol. 36..55 SCC;
+; 56..75 SCC-I. Existing manual targets 33/34 remain available.
+timed_scc_frame:
+        ld d,#0x43
+        sub #36
+        cp #20
+        jr c,timed_scc_index
+        sub #20
+        ld d,#0x49
+timed_scc_index:
+        ld (SCC_INDEX),a
+        ld a,d
+        ld (SCC_PAGE),a
+        ld a,(SCC_INDEX)
+        ld hl,#SCC_SLOTS
+        call scc_index
+        ld a,(hl)
+        bit 4,a
+        jp z,timed_slot_bad
+        ld a,(SCC_PAGE)
+        cp #0x49
+        jr nz,timed_scc_resolve
+        bit 5,(hl)
+        jp z,timed_slot_bad
+timed_scc_resolve:
+        ld a,(SCC_INDEX)
+        call local_slot_id
+        jp c,timed_slot_bad
+        ld (SCAN_SLOT),a
+        ld a,(SCC_INDEX)
+        ld hl,#SCC_USED
+        call scc_index
+        ld a,(SCC_PAGE)
+        cp (hl)
+        jr z,timed_scc_payload
+        ld (hl),a
+        call scc_enable
+timed_scc_payload:
+        ld a,(UCOUNT)
+        ld b,a
+        ld c,#1
+timed_scc_next:
+        in a,(#0x42)
+        ld l,a
+        in a,(#0x42)
+        ld e,a
+        ld a,(SCC_PAGE)
+        cp #0x49
+        ld h,#0x98
+        jr nz,timed_scc_write
+        ld h,#0xb8
+timed_scc_write:
+        call selected_write
+        bit 0,c
+        jr z,timed_scc_more
+        dec c
+        ld a,#0x16
+        out (#0x43),a
+timed_scc_more:
+        djnz timed_scc_next
+        jp timed_ack
+
+scc_index:
+        add a,l
+        ld l,a
+        ret                     ; SCC_SLOTS and SCC_USED do not cross a page
+
+scc_enable:
+        ld e,#0
+        cp #0x49
+        jr nz,scc_enable_compat
+        ld hl,#0xbffe
+        ld e,#0x20
+        call selected_write
+        ld hl,#0xb000
+        ld e,#0x80
+        jp selected_write
+scc_enable_compat:
+        ld a,(SCC_INDEX)
+        ld hl,#SCC_SLOTS
+        call scc_index
+        bit 5,(hl)
+        jr z,scc_enable_standard
+        ld hl,#0xbffe
+        call selected_write
+scc_enable_standard:
+        ld hl,#0x9000
+        ld e,#0x3f
+        jp selected_write
+
+timed_scc_silence:
+        xor a
+        ld (SCC_INDEX),a
+timed_scc_silence_next:
+        ld a,(SCC_INDEX)
+        ld hl,#SCC_USED
+        call scc_index
+        ld a,(hl)
+        or a
+        jr z,timed_scc_silence_step
+        ld (SCC_PAGE),a
+        ld a,(SCC_INDEX)
+        call local_slot_id
+        jr c,timed_scc_silence_step
+        ld (SCAN_SLOT),a
+        ld e,#0
+        ld a,(SCC_PAGE)
+        cp #0x49
+        jr nz,timed_scc_silence_compat
+        call timed_slot_scci_off
+        jr timed_scc_silence_step
+timed_scc_silence_compat:
+        ld hl,#0x988f
+        call selected_write
+        ld hl,#0x9000
+        call selected_write
+timed_scc_silence_step:
+        ld a,(SCC_INDEX)
+        inc a
+        ld (SCC_INDEX),a
+        cp #20
+        jr c,timed_scc_silence_next
+        ret
+
 timed_psg:
         ld a,(UCOUNT)
         ld b,a
@@ -1140,7 +1274,7 @@ timed_ack:
         jp timed_request
 timed_profile_target:
         sub #0x80
-        cp #36
+        cp #76
         jp nc,timed_bad
         push af
         ld a,#0x1e               ; header is in Z80 registers
@@ -1253,6 +1387,14 @@ leave_menu:
         ret
 
 ; Scan at boot or while idle. A confirmed manual scan uses the same probes.
+scan_automatic_scc:
+        ld a,#1
+        ld (SCC_SCAN),a
+        jr scan_automatic
+scan_manual_scc:
+        ld a,#1
+        ld (SCC_SCAN),a
+        jr scan_bulk
 scan_automatic:
         ld a,#1
         ld (SCAN_BULK),a
@@ -1338,6 +1480,7 @@ scan_after_io:
         jp nz,scan_local
 scan_finish:
         xor a
+        ld (SCC_SCAN),a
         ld (SCAN_BULK),a
         jr show_menu
 auto_toggle:
@@ -1358,15 +1501,6 @@ auto_toggle:
 auto_print_mode:
         call puts
         jp show_menu
-opm_toggle:
-        ld a,(OPM_DIRECT)
-        xor #1
-        ld (OPM_DIRECT),a
-        ld hl,#opm_mode_legacy
-        jr z,opm_show_mode
-        ld hl,#opm_mode_direct
-opm_show_mode:
-        call puts
 show_menu:
         ld hl,#key_menu
         ld a,(PLAY_OK)
@@ -1494,6 +1628,14 @@ scan_local_loop:
         ld a,(SCAN_BULK)
         or a
         call nz,scan_slot_signatures
+        ld a,(SCC_SCAN)
+        or a
+        call nz,scan_scc_slot
+        ld a,(SCAN_INDEX)
+        ld hl,#SCC_SLOTS
+        call scc_index
+        ld a,(hl)
+        call scan_slot_record
         ld de,#signature_pac
         ld hl,#0x4018
         ld b,#8
@@ -1555,7 +1697,12 @@ scan_local_next:
         di
         call scan_validate_opm
         ei
+        ld a,(SCC_SCAN)
+        or a
         ld a,#0x1b
+        jr z,scan_send_begin
+        ld a,#0x21
+scan_send_begin:
         out (#0x43),a
         ld hl,#SCAN_DATA
         ld b,#25
@@ -1571,6 +1718,93 @@ scan_send_loop:
         ld hl,#scan_sent
         call puts
         jp scan_finish
+
+; Active SCC mapper probe runs only on explicit G or LSCAN SCC.
+; Exclude this receiver and slots whose waveform window is writable
+; before enabling SCC. Every test byte is restored.
+scan_scc_slot:
+        di
+        ld a,(SCAN_INDEX)
+        ld hl,#SCC_SLOTS
+        call scc_index
+        ld (hl),#0
+        ld de,#init
+        ld hl,#init
+        ld b,#8
+        call local_signature
+        jr z,scan_scc_exit
+        ld hl,#0x9800
+        call scc_try_wave
+        jr z,scan_scc_exit       ; RAM or an already active mapper
+        ld hl,#0x9000
+        ld e,#0x3f
+        call selected_write
+        ld hl,#0x9800
+        call scc_try_wave
+        push af
+        ld hl,#0x9000
+        ld e,#0
+        call selected_write
+        pop af
+        jr nz,scan_scc_exit
+        ld hl,#0xb800
+        call scc_try_wave
+        jr z,scan_scc_original  ; do not enable SCC-I on writable memory
+        ld hl,#0xbffe
+        ld e,#0x20
+        call selected_write
+        ld hl,#0xb000
+        ld e,#0x80
+        call selected_write
+        ld hl,#0xb800
+        call scc_try_wave
+        push af
+        ld e,#0
+        ld hl,#0xb000
+        call selected_write
+        ld hl,#0xbffe
+        call selected_write
+        pop af
+        jr nz,scan_scc_original
+        ld d,#0x30
+        ld bc,#scan_scci_text
+        jr scan_scc_store
+scan_scc_original:
+        ld d,#0x10
+        ld bc,#scan_scc_text
+scan_scc_store:
+        ld a,(SCAN_INDEX)
+        ld hl,#SCC_SLOTS
+        call scc_index
+        ld (hl),d
+        push bc
+        pop hl
+        ei
+        call puts
+        ld a,(SCAN_SLOT)
+        call hex8
+        jp scan_newline
+scan_scc_exit:
+        ei
+        ret
+scc_try_wave:
+        call selected_read
+        ld d,a
+        cpl
+        ld e,a
+        call selected_write
+        call selected_read
+        ld c,a
+        ld e,d
+        call selected_write
+        ld a,d
+        cpl
+        cp c
+        ret
+scan_scc_text:
+        .asciz "SCC detected at slot "
+scan_scci_text:
+        .asciz "SCC-I detected at slot "
 
 scan_validate_opm:
         ld a,(AUTO_OPM_SLOT)
@@ -2609,6 +2843,7 @@ timed_keyoff_opn14:
         call timed_opn_silence
 timed_keyoff_opll:
         call timed_slot_silence
+        call timed_scc_silence
         ld a,(OPLL_GATED)
         or a
         ret z
@@ -2874,7 +3109,7 @@ banner:  .ascii "MSXpi VGM Receiver by EMEF2247"
          .db 13,10
          .ascii "Special thanks to ITOKEN"
          .db 13,10
-         .ascii "Receiver: VGMAUTO1.ROM"
+         .ascii "Receiver: VGMSCC1.ROM (OPM Direct)"
          .db 13,10
          .db 13,10,0
 menu_text:
@@ -2883,7 +3118,7 @@ menu_text:
 key_menu:
          .ascii "D: Fixed test  U: USB test  P: VGM"
          .db 13,10
-         .ascii "F: OPM write mode  T: Auto/manual"
+         .ascii "G: Scan SCC  T: Auto/manual"
          .db 13,10
 scan_only_menu:
          .ascii "C: I/O scan  I: OPL trace  L: PSG/OPLL"
@@ -2897,12 +3132,6 @@ auto_manual_text:
          .db 13,10,0
 auto_enabled_text:
          .ascii "Auto: USB play and scan"
-         .db 13,10,0
-opm_mode_legacy:
-         .ascii "OPM mode: WRSLT"
-         .db 13,10,0
-opm_mode_direct:
-         .ascii "OPM mode: Direct"
          .db 13,10,0
 timed_opm_busy_text:
          .ascii "OPM BUSY timeout. Writes (hex): "

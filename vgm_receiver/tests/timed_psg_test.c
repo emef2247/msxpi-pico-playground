@@ -86,6 +86,16 @@ static void test_stream(void) {
 
 int main(void) {
     test_stream();
+    track = (TimedPsg){.expected = 2, .duration = 1000, .declared_chips = 1 << CHIP_OPN, .streaming = true};
+    TimedChunk scc = {.count = 2, .bytes = {
+        0, 0, 0, 0, TARGET_SCC_FIRST + 11, 0x8f, 1,
+        0, 0, 0, 0, TARGET_SCCI_FIRST + 12, 0xaf, 1
+    }};
+    assert(!timed_store(&track, &scc, 0, 1000));
+    const TimedFrame first_scc = timed_frame(&track, 0, 0);
+    const TimedFrame second_scc = timed_frame(&track, 1, 1);
+    assert(first_scc.due == 0 && first_scc.writes == 1 && first_scc.bytes[3] == TARGET_SCC_FIRST + 11);
+    assert(second_scc.due == 0 && second_scc.writes == 1 && second_scc.bytes[3] == TARGET_SCCI_FIRST + 12);
     track = (TimedPsg){0};
     track.expected = 37;
     track.duration = 20000;

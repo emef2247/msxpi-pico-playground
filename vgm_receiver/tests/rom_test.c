@@ -17,7 +17,7 @@ enum Scan { NO_SCAN, SCAN_MOON, SCAN_AUDIO, SCAN_ABSENT, SCAN_CANCEL,
             SCAN_DUAL_OPN, SCAN_OPN_AND_OPNA, SCAN_NO_TIMER, SCAN_NO_SSG, SCAN_STUCK_BUSY,
             SCAN_Y8950_SECOND, SCAN_OPL_LEGACY, SCAN_OPN3, SCAN_OPN3_COMPAT, SCAN_OPL4,
             TRACE_AUDIO, TRACE_MOON, ASSIGN_AUDIO, BULK_SCAN, CORE_SCAN };
-enum AutoMode { OLD_PICO, AUTO_BOOT, AUTO_RESCAN, AUTO_SHIFT };
+enum AutoMode { OLD_PICO, AUTO_BOOT, AUTO_RESCAN, AUTO_SHIFT, AUTO_SCC };
 enum OplKind { OPL_NONE, OPL_LEGACY, OPL3_L, OPL4, Y8950 };
 enum { REQUEST = 0x10, BEGIN = 0x11, READ_DONE = 0x12, BLOCK_DONE = 0x13, FINISH = 0x14, ABORT = 0x15,
        FIRST_WRITE = 0x16, BAD_FRAME = 0x17, VGM_INFO = 0x18, VGM_START = 0x19, BUSY_TIMEOUT = 0x1a };
@@ -43,6 +43,7 @@ static const SoundWrite layered[] = {
 };
 static const unsigned starts[] = {0, 2, 3, 4, 5, 6, 7};
 static const SoundWrite opll[] = {{7, 0x20, 0x19}, {14, 0x20, 0x18}, {15, 0x20, 0x1b}};
+static const SoundWrite dual_scc[] = {{47,0,0x12},{68,0,0x34},{47,0x8f,1}};
 static const SoundWrite y8950[] = {{6, 0xb0, 0x32}, {6, 0xb0, 0x12}, {6, 0x43, 0x10}};
 static const SoundWrite slot_tones[][3] = {
     {{32, 0x20, 0xc7}, {32, 8, 0x78}, {32, 8, 0}},
@@ -58,7 +59,9 @@ typedef struct {
     unsigned ready_at, first_writes, bad_frames;
     unsigned busy_timeouts, profile_bytes, profile_retries, profile_headers, profile_acks, profile_polls;
     bool profile, profile_select;
-    bool direct, stuck, toggled;
+    bool direct, stuck;
+    bool scc_on[2], scci_on, scci_mode;
+    uint8_t scc_wave[2], scci_wave;
     enum AutoMode auto_mode;
     bool auto_select;
     uint8_t mailbox;
@@ -135,8 +138,8 @@ static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, vo
         return 0xc9;
     }
     if (fetch && addr == 0x9c) {
-        assert(m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN);
-        z80ex_set_reg(cpu, regAF, m->finished && m->repeated ? 0 : 0x40);
+        assert(m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN || m->auto_mode == AUTO_SCC);
+        z80ex_set_reg(cpu, regAF, m->finished && (m->repeated || m->auto_mode == AUTO_SCC) ? 0 : 0x40);
         return 0xc9;
     }
     if (fetch && addr == 0x9f) {
@@ -157,16 +160,12 @@ static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, vo
             if (m->scan == CORE_SCAN && m->keys < 4) key = "K1BY"[m->keys];
             ++m->keys;
         }
-        if (key == 'P' && m->direct && !m->toggled) {
-            m->toggled = true;
-            key = 'F';
-        }
         if (m->scenario>=VGM_CLEAN && (m->finished || m->aborted || m->bad_frames || m->busy_timeouts)) {
             key=27;
             if (m->repeat && m->finished && !m->repeated) {
                 ++m->repeated;
                 m->requested=m->received=m->writes=m->finished=m->first_writes=0;
-                key = m->direct ? 'F' : 'P';
+                key = 'P';
             }
         }
         z80ex_set_reg(cpu, regAF, key << 8);
@@ -175,6 +174,31 @@ static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, vo
         const uint8_t slot = z80ex_get_reg(cpu, regAF) >> 8;
         const uint16_t hl = z80ex_get_reg(cpu, regHL);
         const uint8_t value = z80ex_get_reg(cpu, regDE);
+        if (m->auto_mode == AUTO_SCC && (slot == 0x82 || slot == 0x86) && hl >= 0x9000 && hl < 0xc000) {
+            const bool second = slot == 0x86;
+            if (addr == 0x000c) {
+                const uint8_t result = hl == 0x9800 && m->scc_on[second] ? m->scc_wave[second] :
+                                       second && hl == 0xb800 && m->scci_on ? m->scci_wave : 0xff;
+                z80ex_set_reg(cpu, regAF, result << 8);
+            } else if (hl == 0x9000) {
+                m->scc_on[second] = value == 0x3f;
+            } else if (second && hl == 0xbffe) {
+                m->scci_mode = value == 0x20;
+            } else if (second && hl == 0xb000) {
+                m->scci_on = m->scci_mode && value == 0x80;
+            } else if (second && m->scci_on && hl >= 0xb800 && hl < 0xb900) {
+                if (hl == 0xb800) m->scci_wave = value;
+                write_timed(m,68,hl & 0xff,value);
+            } else if (m->scc_on[second] && hl >= 0x9800 && hl < 0x9900) {
+                if (hl == 0x9800) m->scc_wave[second] = value;
+                write_timed(m,47,hl & 0xff,value);
+            }
+            return 0xc9;
+        }
+        if (m->auto_mode == AUTO_SCC && hl >= 0x9000 && hl < 0xc000) {
+            if (addr == 0x000c) z80ex_set_reg(cpu, regAF, 0xff00);
+            return 0xc9;
+        }
         if (hl == 0x3ff0 || hl == 0x3ff1)
             assert(!m->direct || m->phase != 2 || m->repeated);
         if (addr == 0x000c) {
@@ -456,11 +480,12 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                 break;
             }
             if (val == 0x20) {
-                assert(m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN);
+                assert(m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN || m->auto_mode == AUTO_SCC);
                 assert(m->scans && !m->mailbox && !m->phase);
                 ++m->polls;
                 if (m->polls == 1) m->mailbox = 0x5a;
                 else if (m->auto_mode == AUTO_RESCAN && m->scans == 1) m->mailbox = 0x42;
+                else if (m->auto_mode == AUTO_SCC && m->scans == 1) m->mailbox = 0x47;
                 else {
                     if (m->finished) {
                         assert(!m->repeated && m->writes == 3);
@@ -472,7 +497,8 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                 }
                 break;
             }
-            if (val==0x1b) {
+            if (val==0x1b || val==0x21) {
+                assert(val==0x1b || (m->auto_mode==AUTO_SCC && m->scans==1));
                 ++m->scans;
                 m->inventory_count=0;
                 m->inventory_active=true;
@@ -512,6 +538,7 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                         static const SoundWrite psg_only[] = {{0,0,0x40},{0,0,0x41},{0,0,0x42}};
                         if ((m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN) && m->repeated)
                             rows = psg_only;
+                        if (m->auto_mode == AUTO_SCC) rows = dual_scc;
                         const unsigned group = m->requested - 1, frames = m->direct ? 1 : extra ? 3 : sizeof starts / sizeof starts[0] - 1;
                         const unsigned n = group < frames ? m->direct ? 3 : extra ? 1 : starts[group + 1] - starts[group] : 0;
                         const unsigned start = extra ? group : starts[group];
@@ -617,7 +644,7 @@ static Z80EX_BYTE interrupt_bus(Z80EX_CONTEXT *cpu, void *arg) {
 }
 
 static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan, bool repeat, bool profile, bool direct, bool stuck, enum AutoMode auto_mode) {
-    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .profile = profile, .direct = direct, .stuck = stuck, .auto_mode = auto_mode, .primary = 0xe4, .secondary = 0xaa, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
+    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .profile = profile, .direct = direct || (scenario == VGM_OPM && auto_mode != AUTO_SCC), .stuck = stuck, .auto_mode = auto_mode, .primary = 0xe4, .secondary = 0xaa, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
     memcpy(m.mem + 0x4000, rom, 16384);
     m.mem[0x141] = 0x3e; m.mem[0x142] = scenario == NO_V_KEY ? 8 : 0; m.mem[0x143] = 0xc9;
     m.mem[0x38] = 0xfb; m.mem[0x39] = 0xc9; // EI; RET.
@@ -637,9 +664,17 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
     }
     assert(z80ex_get_reg(cpu, regPC) == 0x3000 && !m.selected);
     z80ex_destroy(cpu);
+    if (auto_mode == AUTO_SCC) {
+        assert(m.scans == 2 && m.finished == 1 && m.received == 3 && m.writes == 3);
+        assert(m.inventory[5+11] == 0x10 && m.inventory[5+12] == 0x34);
+        assert(!memcmp(m.timed_writes, dual_scc, sizeof dual_scc));
+        assert(!m.scc_on[0] && !m.scc_on[1] && !m.scci_on && !m.scci_mode);
+        puts("Indexed SCC and SCC-I: two expanded slots detected, routed and closed");
+        return;
+    }
     if (auto_mode == AUTO_BOOT || auto_mode == AUTO_RESCAN) {
         assert(m.scans == (auto_mode == AUTO_RESCAN ? 2u : 1u) && m.repeated == 1 && m.keys == 1);
-        assert(m.finished == 1 && m.writes == 3 && m.received == 3 && m.timed_writes[2].value == 0x42);
+        assert(m.finished == 1 && m.writes == 3 && m.received == 1 && m.timed_writes[2].value == 0x42);
         assert(m.mem[0xc3a0] == 0x86 && m.mem[0xc323] == 1);
         puts("USB automatic boot/scan/play: OPM then PSG, slot inventory retained");
         return;
@@ -648,13 +683,13 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
         assert(m.scans == 1 && !m.polls && m.keys >= 4);
         puts("Automatic receiver with Shift boot: manual B -> Y and P verified");
     }
-    if (direct) {
+    if (m.direct) {
         assert(m.primary == 0xe4 && m.secondary == 0xaa && m.maps == 1 && m.restores == 1);
         assert(m.secondary_writes == (scan == BULK_SCAN ? 2u : 0u));
         assert(m.direct_writes == (stuck ? 1u : 3u));
         assert(m.first_writes == 1 && !m.aborted);
         assert(!memcmp(m.timed_writes, slot_tones[0], m.direct_writes * sizeof(SoundWrite)));
-        assert(strstr(m.screen, "OPM mode: Direct"));
+        assert(strstr(m.screen, "OPM Direct"));
         if (stuck) {
             assert(m.busy_timeouts == 1 && m.writes == 1 && !m.finished);
             assert(strstr(m.screen, "OPM BUSY timeout. Writes (hex): 0001"));
@@ -662,7 +697,7 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
             assert(m.received == 1 && m.finished == 1 && m.writes == 3);
             assert(m.profile_headers == (profile ? (repeat ? 2u : 1u) : 0u));
             assert(m.profile_acks == m.profile_headers);
-            if (repeat) assert(m.repeated == 1 && strstr(m.screen, "OPM mode: WRSLT"));
+
         }
         printf("Direct OPM slot %s: %u writes in one map/restore, BUSY timeout=%u\n",
                scan == BULK_SCAN ? "expanded" : "primary", m.direct_writes, m.busy_timeouts);
@@ -684,7 +719,7 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
         assert(strstr(m.screen, "MSXpi hardware design by Piigaa\r\n"
                       "Special thanks to Niga\r\n"
                       "Special thanks to ITOKEN\r\n"
-                      "Receiver: VGMAUTO1.ROM\r\n"));
+                      "Receiver: VGMSCC1.ROM (OPM Direct)\r\n"));
     }
     if (scan) {
         if (scan != ASSIGN_AUDIO) assert(strstr(m.screen, "Check that I/O ports do not overlap."));
@@ -835,12 +870,12 @@ int main(int argc, char **argv) {
     run(rom, ABSENT, SCAN_DUAL_OPN);
     run(rom, VGM_LONG, NO_SCAN);
     run(rom, VGM_OPM, BULK_SCAN);
-    run_case(rom,VGM_OPM,BULK_SCAN,true,false,false,false,OLD_PICO);
     run_case(rom,VGM_CLEAN,NO_SCAN,false,true,false,false,OLD_PICO);
     run_case(rom,VGM_OPM,NO_SCAN,false,false,true,false,OLD_PICO);
-    run_case(rom,VGM_OPM,BULK_SCAN,true,true,true,false,OLD_PICO);
+    run_case(rom,VGM_OPM,BULK_SCAN,false,true,true,false,OLD_PICO);
     run_case(rom,VGM_OPM,BULK_SCAN,false,false,true,true,OLD_PICO);
     run_case(rom,VGM_OPM,BULK_SCAN,false,false,false,false,AUTO_BOOT);
     run_case(rom,VGM_OPM,BULK_SCAN,false,false,false,false,AUTO_RESCAN);
     run_case(rom,VGM_OPM,BULK_SCAN,false,false,false,false,AUTO_SHIFT);
+    run_case(rom,VGM_AUDIO,BULK_SCAN,false,false,false,false,AUTO_SCC);
 }

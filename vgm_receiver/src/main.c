@@ -25,7 +25,7 @@ enum {
     SETUP_REQUIRED = 0x1c, PROFILE_DATA = 0x1d, PROFILE_HEADER = 0x1e, PROFILE_ACK = 0x1f,
     PROFILE_SELECT = 0x6a, PROFILE_PERIOD = 16,
     AUTO_SELECT = 0x6b, AUTO_POLL = 0x20, AUTO_IDLE = 0x5a,
-    AUTO_PLAY = 0x50, AUTO_SCAN = 0x42,
+    AUTO_PLAY = 0x50, AUTO_SCAN = 0x42, AUTO_SCAN_SCC = 0x47,
     BLOCKS = PSG_BLOCKS, RECORDS = PSG_RECORDS, RECORD_BYTES = PSG_RECORD_BYTES
 };
 enum { READ_SM = 0, CONTROL_SM = 0, PROBE_SM = 1 };
@@ -79,9 +79,10 @@ static ProfileChip profile_totals[PROFILE_RANGES][CHIP_COUNT];
 static uint32_t profile_ticket, profile_request_ticket;
 static bool profile_supported;
 
-enum { SCAN_BEGIN = 0x1b, SCAN_BYTES = 25 };
+enum { SCAN_BEGIN = 0x1b, SCAN_BEGIN_SCC = 0x21, SCAN_BYTES = 25 };
 static uint8_t inventory[SCAN_BYTES];
-static bool scan_ready, scan_requested;
+static bool scan_ready;
+static uint8_t scan_requested;
 static critical_section_t report_lock;
 static critical_section_t upload_lock;
 static enum { UPLOAD_EMPTY, UPLOAD_READY, UPLOAD_ACTIVE } upload_state;
@@ -238,6 +239,7 @@ static void bus_worker(void) {
     unsigned profile_bytes = 0, profile_retries = 0;
     uint32_t profile_sent_at = 0, profile_header_us = 0, profile_payload_us = 0, profile_ack_at = 0;
     unsigned scan_count = SCAN_BYTES + 1;
+    bool scan_includes_scc = false;
     uint8_t scan[SCAN_BYTES];
     uint32_t scan_started = 0;
     for (;;) {
@@ -260,7 +262,8 @@ static void bus_worker(void) {
                     if (auto_boot) {
                         auto_rom = true;
                         critical_section_enter_blocking(&report_lock);
-                        scan_ready = scan_requested = false;
+                        scan_ready = false;
+                        scan_requested = 0;
                         critical_section_exit(&report_lock);
                         pio_sm_put(pio0, READ_SM, AUTO_IDLE);
                     }
@@ -294,23 +297,26 @@ static void bus_worker(void) {
                     if (data == 0x5a) {
                         critical_section_enter_blocking(&report_lock);
                         memcpy(inventory, scan, sizeof inventory);
-                        scan_ready = true;
-                        scan_requested = false;
+                        if (scan_requested != AUTO_SCAN_SCC || scan_includes_scc) {
+                            scan_ready = true;
+                            scan_requested = 0;
+                        }
                         critical_section_exit(&report_lock);
                     }
                 } else if (data == AUTO_POLL && auto_rom && !session && stage == IDLE) {
                     if (fifo_pending()) continue;
                     critical_section_enter_blocking(&report_lock);
-                    const bool want_scan = scan_requested;
+                    const uint8_t scan_command = scan_requested;
                     critical_section_exit(&report_lock);
                     critical_section_enter_blocking(&upload_lock);
                     const bool want_play = track_state == TRACK_READY;
                     const bool busy = track_state == TRACK_ACTIVE;
                     critical_section_exit(&upload_lock);
                     // Only the idle ROM polls. Keep the response out of the frame DMA path.
-                    pio_sm_put(pio0, READ_SM, !busy && want_scan ? AUTO_SCAN : want_play ? AUTO_PLAY : AUTO_IDLE);
-                } else if (data == SCAN_BEGIN && !session && stage == IDLE) {
+                    pio_sm_put(pio0, READ_SM, !busy && scan_command ? scan_command : want_play ? AUTO_PLAY : AUTO_IDLE);
+                } else if ((data == SCAN_BEGIN || data == SCAN_BEGIN_SCC) && !session && stage == IDLE) {
                     scan_count = 0;
+                    scan_includes_scc = data == SCAN_BEGIN_SCC;
                     scan_started = now;
                 } else if ((data == SESSION || data == USB_SESSION || data == VGM_SESSION) && stage == IDLE && !session) {
                     report.completed = report.errors = report.pending = 0;
@@ -665,18 +671,20 @@ static void show_trace(uint32_t ticket, unsigned requested) {
 static bool timing_command(const char *line, size_t length) {
     if (length < 4 || line[0] != 'L') return false;
     if (length == 5 && !memcmp(line, "LINFO", 5)) {
-        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1 PROFILE1 AUTO1");
+        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1 PROFILE1 AUTO1 SCC1");
         return true;
     }
-    if (length == 5 && !memcmp(line, "LSCAN", 5)) {
+    const bool scan_scc = length == 9 && !memcmp(line, "LSCAN SCC", 9);
+    if (scan_scc || (length == 5 && !memcmp(line, "LSCAN", 5))) {
         critical_section_enter_blocking(&report_lock);
         scan_ready = false;
-        scan_requested = true;
+        scan_requested = scan_scc ? AUTO_SCAN_SCC : AUTO_SCAN;
         critical_section_exit(&report_lock);
         puts("OK LSCAN 1");
         return true;
     }
-    if (length == 6 && !memcmp(line, "LSCAN?", 6)) {
+    const bool scan_extended = length == 7 && !memcmp(line, "LSCAN2?", 7);
+    if (scan_extended || (length == 6 && !memcmp(line, "LSCAN?", 6))) {
         uint8_t snapshot[SCAN_BYTES];
         critical_section_enter_blocking(&report_lock);
         const bool ready = scan_ready;
@@ -685,7 +693,8 @@ static bool timing_command(const char *line, size_t length) {
         if (!ready) puts("SCAN WAIT");
         else {
             printf("SCAN ");
-            for (unsigned i = 0; i < SCAN_BYTES; ++i) printf("%02x", snapshot[i]);
+            for (unsigned i = 0; i < SCAN_BYTES; ++i)
+                printf("%02x", scan_extended || i < 5 ? snapshot[i] : snapshot[i] & 0x0f);
             putchar('\n');
         }
         return true;
