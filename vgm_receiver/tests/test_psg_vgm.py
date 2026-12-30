@@ -16,6 +16,19 @@ import test_tones
 
 
 class TestTonesTest(unittest.TestCase):
+    def test_dual_opl3_stress_timing_and_counts(self):
+        track = test_tones.opl3_stress_track()
+        self.assertLess(len(track.writes), psg_vgm.MAX_WRITES)
+        self.assertEqual(track.duration_us, 12_000_000)
+        self.assertEqual(track.writes[:2], [(0, 2, 5, 1), (0, 29, 5, 1)])
+        self.assertEqual([row[0] for row in track.writes], sorted(row[0] for row in track.writes))
+        for start, count in ((3, 4), (6, 12), (9, 24)):
+            for tick, output_order in enumerate(((1, 28), (28, 1))):
+                when = start * 1_000_000 + 8_000 * tick
+                targets = [target for time, target, _, _ in track.writes if time == when]
+                self.assertEqual(targets, [output_order[0]] * count + [output_order[1]] * count)
+        self.assertEqual(track.writes[-2:], [(11_000_000, 1, 0xb0, 0x12), (11_000_000, 28, 0xb0, 0x16)])
+
     def test_opll_solo_order_and_shared_onset(self):
         track = test_tones.track_for(["opll-internal", "opll-1-0", "opll-1-1", "opll-2-3"])
         ons = [(time, target, value) for time, target, reg, value in track.writes if reg == 0x20 and value & 0x10]

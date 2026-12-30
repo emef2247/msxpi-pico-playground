@@ -24,8 +24,8 @@ enum { REQUEST = 0x10, BEGIN = 0x11, READ_DONE = 0x12, BLOCK_DONE = 0x13, FINISH
 typedef struct { uint8_t target, reg, value; } SoundWrite;
 enum { LONG_FRAMES = 2049, LONG_WRITES_PER_FRAME = 32 };
 static SoundWrite long_write(unsigned index) {
-    const unsigned chip = index / LONG_WRITES_PER_FRAME % 3;
-    const uint8_t targets[] = {0, 1, 3}, regs[] = {0, 0x40, 0x30};
+    const unsigned chip = index / LONG_WRITES_PER_FRAME % 7;
+    const uint8_t targets[] = {0, 1, 28, 2, 29, 3, 4}, regs[] = {0, 0x40, 0xa0, 0x41, 0xa1, 0x30, 0x31};
     return (SoundWrite){targets[chip], regs[chip], (uint8_t)index};
 }
 typedef struct {
@@ -387,7 +387,7 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
         case 0xc0: case 0xc2: m->fm_regs[5 + (low - 0xc0) / 2] = val; break;
         case 0xc1: case 0xc3: {
             const unsigned target = 5 + (low - 0xc1) / 2;
-            write_timed(m, target, m->fm_regs[target], val);
+            write_timed(m, m->scenario == VGM_LONG ? 28 + (target - 5) : target, m->fm_regs[target], val);
             break;
         }
         case 0xa1:
@@ -548,7 +548,7 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                 case VGM_INFO:
                     assert(m->scenario >= VGM_CLEAN && m->requested == 0);
                     m->frame[0] = 0xa5;
-                    m->frame[1] = m->scenario == VGM_LONG ? 7 : m->scenario >= VGM_OPM ? 64 : m->scenario == VGM_OPLL ? 32 : m->scenario == VGM_AUDIO ? 16 :
+                    m->frame[1] = m->scenario == VGM_LONG ? 0x87 : m->scenario >= VGM_OPM ? 64 : m->scenario == VGM_OPLL ? 32 : m->scenario == VGM_AUDIO ? 16 :
                                   (m->scenario == VGM_CLEAN || m->scenario == VGM_BUSY) ? 7 : 1;
                     m->frame[2] = 0x5a;
                     m->frame_size = 3;

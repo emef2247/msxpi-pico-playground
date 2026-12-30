@@ -86,7 +86,21 @@ def print_status(port, line):
             print(detail)
 
 
-def play_track(port, track, wait):
+def print_trace(port, ticket):
+    cursor = 0
+    while True:
+        line = command_reply(port, f"LTRACE {ticket} {cursor}\n".encode("ascii"), "OK LTRACE ")
+        entry = line.removeprefix("OK LTRACE ")
+        if entry == "WAIT":
+            return
+        next_cursor = int(entry.split()[0])
+        if next_cursor <= cursor:
+            raise ValueError("Unexpected playback trace cursor.")
+        print(f"trace {entry}")
+        cursor = next_cursor
+
+
+def play_track(port, track, wait, *, trace=False):
     begin = command_reply(port, f"LBEGIN {len(track.writes)} {track.duration_us}\n".encode("ascii"), "OK LBEGIN ")
     ticket = begin.split()[-1]
     try:
@@ -96,7 +110,7 @@ def play_track(port, track, wait):
         if command_reply(port, b"LEND\n", "OK VREADY ") != f"OK VREADY {ticket}":
             raise ValueError("Unexpected VGM upload ticket.")
         print(f"OK VREADY {ticket}: {len(track.writes)} writes, {track.duration_us / 1e6:.3f} s.", flush=True)
-        print("Press P at the MX-10 test menu.", flush=True)
+        print("Press P at the MSX receiver menu.", flush=True)
         if track.ignored:
             print(f"Skipped {track.ignored} unsupported chip, non-FM OPNA, I/O or PCM commands.")
         if track.clock_hz and abs(track.clock_hz - 1789773) > 2:
@@ -113,6 +127,8 @@ def play_track(port, track, wait):
                 fields = dict(item.split("=", 1) for item in line.split())
                 if fields["finish"] == "1" or fields["abort"] == "1":
                     print_status(port, line)
+                    if trace:
+                        print_trace(port, ticket)
                     return 0 if fields["finish"] == "1" else 1
                 if any(fields[key] != "0" for key in ("fifo_pending", "frame_errors", "protocol_errors", "busy_timeouts")):
                     print_status(port, line)
@@ -139,6 +155,8 @@ def main():
     actions.add_argument("--input", type=Path, help="text file with one register/value pair per line")
     actions.add_argument("--vgm", type=Path, help="play AY, OPL3 and OPNA FM layers with original waits")
     actions.add_argument("--tone", metavar="OUTPUT[,OUTPUT...]", help="upload diagnostic tones")
+    actions.add_argument("--opl3-stress", action="store_true",
+                         help="test two OPL3s at MOON C4h-C7h and AUDIO C0h-C3h")
     actions.add_argument("--list-tones", action="store_true", help="list diagnostic tone output names")
     parser.add_argument("--wait", type=float, default=60, metavar="SECONDS",
                         help="seconds to wait for the MX-10 result, or 0 to only upload")
@@ -166,6 +184,8 @@ def main():
     try:
         names = args.tone.lower().split(",") if args.tone else []
         track = test_tones.track_for(names) if names else psg_vgm.load(args.vgm) if args.vgm else None
+        if args.opl3_stress:
+            track = test_tones.opl3_stress_track()
         if track or args.stop or args.status:
             with serial.Serial(args.port, 115200, timeout=0.20, write_timeout=5) as port:
                 wait_for_msxpi(port)
@@ -173,7 +193,14 @@ def main():
                     if names:
                         command_reply(port, b"LINFO\n", "OK LINFO SCAN7")
                         print("Test outputs: " + ", ".join(names), flush=True)
-                    return play_track(port, track, args.wait)
+                    if args.opl3_stress:
+                        info = command_reply(port, b"LINFO\n", "OK LINFO SCAN7")
+                        if "TRACE1" not in info.split():
+                            raise ValueError("This test requires the TRACE1 UF2 (VGMPROF1.UF2).")
+                        print("Outputs: MOON C4h-C7h (low), AUDIO C0h-C3h (high).")
+                        print("Solo then both. Two-second load stages start at 3, 6 and 9 s.")
+                        print("Scheduled writes/s for both outputs: 1000, 3000, 6000.", flush=True)
+                    return play_track(port, track, args.wait, trace=args.opl3_stress)
                 if args.stop:
                     print(command_reply(port, b"LSTOP\n", "OK LSTOP"))
                 else:

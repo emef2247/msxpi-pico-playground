@@ -67,6 +67,41 @@ def tone_registers(name, target, index):
     return setup, (base + 15, 1), (base + 15, 0)
 
 
+# Each stage runs for two seconds. The one-second gaps expose any overrun.
+OPL3_STRESS_STAGES = ((3, 4), (6, 12), (9, 24))
+OPL3_STRESS_PERIOD_US = 8_000
+
+
+def opl3_stress_track():
+    writes = [(0, 2, 5, 1), (0, 29, 5, 1)]
+    outputs = ((1, 0x44, 0x12, 250_000), (28, 0x88, 0x16, 1_250_000))
+    for target, fnum, block, solo_at in outputs:
+        writes.extend((0, target, reg, 0) for reg in range(0xb0, 0xb9))
+        writes.extend((0, target, reg, value) for reg, value in opl_setup(fnum, True))
+        writes.extend((time, target, 0xb0, value) for time, value in (
+            (solo_at, block | 0x20), (solo_at + 650_000, block),
+            (2_250_000, block | 0x20), (2_750_000, block),
+        ))
+    carrier_levels = (0x43, 0x44, 0x45, 0x4b, 0x4c, 0x4d, 0x53, 0x54)
+    for start, count in OPL3_STRESS_STAGES:
+        for tick, offset in enumerate(range(0, 2_000_000, OPL3_STRESS_PERIOD_US)):
+            time = start * 1_000_000 + offset
+            ordered_outputs = outputs if tick % 2 == 0 else reversed(outputs)
+            for target, fnum, block, _ in ordered_outputs:
+                # Leave a brief audible gap every 256 ms. The other seven
+                # channels stay keyed off while their FM registers carry load.
+                gate = 0x20 if tick % 32 < 28 else 0
+                registers = [(0xb0, block | gate), (0xa0, fnum), (0x43, 0x10), (0xa1, tick & 0xff)]
+                registers.extend((0xa0 + channel, (tick + channel) & 0xff) for channel in range(2, 8))
+                registers.extend((reg, (tick + reg) & 0x3f) for reg in carrier_levels[1:])
+                registers.extend((0xb0 + channel, block) for channel in range(1, 8))
+                writes.extend((time, target, reg, value) for reg, value in registers[:count])
+        for target, _, block, _ in outputs:
+            writes.append(((start + 2) * 1_000_000, target, 0xb0, block))
+    writes.sort(key=lambda row: row[0])
+    return PsgTrack(writes, 12_000_000, 0, 0)
+
+
 def track_for(names):
     channels = [(name, target_for(name)) for name in names]
     targets = {target for _, target in channels}

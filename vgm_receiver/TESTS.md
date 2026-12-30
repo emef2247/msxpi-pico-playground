@@ -57,3 +57,15 @@ py .\psg_batch\tools\send_psg_usb.py COM9 --tone audio-c0
 `I` の `P0/P1/P2` はPCM開始前・開始後・停止後です。`--` はその段階まで試行していないことを示します。OPNAの補足表示の `FF` は実際の `FFh` またはステータスが得られなかった段階です。OPL4のID部分は `7Fh` の上位3ビットで判定します。OPN3-LがYM2608互換モードで動いている場合、ID `01h` だけではチップを確定できません。 [YMF278B仕様書](https://map.grauw.nl/resources/sound/yamaha_ymf278b.pdf) · [YMF288仕様書](https://www.cpcwiki.eu/imgs/e/ea/YMF288.pdf) · [Y8950仕様書](https://ebsoft.fr/dms/www/op/op.Download.php?documentid=131&version=1)
 
 **S** のテストは指定した既知のスロットだけを操作します。SCCは波形RAMの試験バイトを戻してマッパーを解除し、NEOTRONはサウンドレジスターだけを使ってマッパーを初期バンクに戻します。複数のスロットに対する調査は順に行います。OPL4 Waveサンプル、MSX-AUDIOのADPCM再生、NEOTRONのADPCM再生はこの試奏の対象外です。 [SCC/SCC+レジスター](https://www.msx.org/wiki/Konami_SCC/SCC%2B_Programming) · [NEOTRONマニュアル](https://dokuwiki.popolon.synology.me/lib/exe/fetch.php?media=neotron.pdf#page=8)
+
+### OPL3 2台の負荷試験
+
+**C → Y** の一覧で、MOON（C4h–C7h）とAUDIO（C0h–C3h）の両方が OPL3-L と出る構成を使います。AUDIO側では C2h/C3h も2台目のOPL3の上位バンクです。この試験には `VGMOPM1.ROM` と `VGMPROF1.UF2` を使います。
+
+```powershell
+py .\tools\send_psg_usb.py COM9 --opl3-stress | Tee-Object -FilePath .\opl3-stress.log
+```
+
+`OK VREADY` が出たらMSX側で **P** を押します。まずMOONの低音、AUDIOの高音、両方の順で鳴ります。3–5秒、6–8秒、9–11秒は両方を鳴らし、8 msごとに各OPL3へ4、12、24書き込みを送ります。2台合計でそれぞれ約1,000、3,000、6,000書き込み/秒です。負荷中は短い無音を挟んで規則的に発音し、負荷段階の間に1秒の無音があります。
+
+PCのログで `chip=OPL3`（MOON）と `chip=OPL3-AUDIO`（AUDIO）の `records=sent=ack` と `finish=1` を確認します。各秒の `trace` にある `block_us` は、VGM相当の予定時刻から各ブロックの完了通知までの最大遅れです。同じ負荷段階で秒を追って遅れが増えるか、`fifo_pending`、`frame_errors`、`protocol_errors` が出るかを見ます。音の確認は各カートリッジの出力も確認してください。テストデータは再生前に全量をPicoへ転送します。
