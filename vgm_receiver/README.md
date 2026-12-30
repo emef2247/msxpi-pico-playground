@@ -159,7 +159,7 @@ Z80 側には SDCC の `sdasz80`、`sdldz80`、`makebin` が必要です。ROM �
 
 ```sh
 cc -Wall -Wextra -Werror vgm_receiver/tests/rom_test.c -lz80ex -o /tmp/psg-batch-rom-test
-/tmp/psg-batch-rom-test vgm_receiver/z80/build/vgmopm1.rom
+/tmp/psg-batch-rom-test vgm_receiver/z80/build/vgmauto1.rom
 cc -Wall -Wextra -Werror vgm_receiver/tests/usb_queue_test.c vgm_receiver/src/usb_queue.c -o /tmp/psg-usb-queue-test
 /tmp/psg-usb-queue-test
 cc -Wall -Wextra -Werror vgm_receiver/tests/timed_psg_test.c vgm_receiver/src/timed_psg.c vgm_receiver/src/usb_queue.c -o /tmp/timed-psg-test
@@ -169,3 +169,13 @@ python3 -m unittest discover -s vgm_receiver/tests
 
 
 タイミング診断対応は `LINFO` の `PROFILE1` で確認できます。ロード中のチケットに `LPROF <ticket> <start-ms> <end-ms> <start2-ms> <end2-ms>` を送ると、予定時刻の指定範囲で各音源の16ブロックに1回だけ計測します。第2区間を省くときは最後を `0 0` にします。`LPROF? <ticket> <index>` の index は 0–15（2区間×8音源）です。ヘッダー取得・ペイロード区間・完了通知は Pico の µs タイマーで測り、FIFO の IN 命令と OPNA BUSY 待ちは Z80 の命令サイクルで集計します。ペイロード時間には音源書き込みも含まれます。
+
+## 自動走査と自動再生（VGMAUTO1）
+
+`VGMAUTO1.ROM` と `VGMAUTO1.UF2` の組み合わせで、起動時に受信ROMが一括走査を実行します。従来の B → Y と同じI/O検査を行うため、I/Oが重複しない構成で使用してください。SFG候補が複数ある場合の **S → O** によるスロット指定も使えます。
+
+PC側では、VGM Station または DeskTopOrchestra の MSXpi 出力で **再生** を押します。Picoが先読みを終えると、MSX側の待機メニューから再生を始めます。PCの **検出** は待機中の再走査を要求します。曲ごとにPCから届く音源マスクを使用し、選択済みスロットは保持します。再生中に走査は入りません。
+
+- **T** は自動／手動の切り替えです。手動モードでは **B → Y** で走査し、**P** で再生します。自動モードでも手動キーを使えます。
+- 受信ROM起動時に **Shift** を押していると自動走査を省略し、手動モードで起動します。Vキーで起動する構成では **V＋Shift** を使います。古いUF2では手動になります。
+- USB側の `LSCAN`、`LSTART`／`LEND` は既存のままです。自動化はROMとPicoの間で行うため、この経路を使う両アプリから同じ組み合わせを使用できます。旧版のPCアプリにPキーの案内が出ても、自動モードなら受信側で開始します。

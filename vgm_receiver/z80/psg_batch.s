@@ -61,6 +61,10 @@ OPM_DIRECT = 0xc3a4
 OPM_PRIMARY = 0xc3a5
 OPM_SECONDARY = 0xc3a6
 OPM_TEMP_PRIMARY = 0xc3a7
+AUTO_CAP = 0xc3a8
+AUTO_ENABLE = 0xc3a9
+SLOT_PLAY_ID = 0xc3aa
+AUTO_INVENTORY = 0xc3ab
 
 init:
         ld a,#5
@@ -80,6 +84,9 @@ init:
         ld (SLOT_READY_MODE),a
         ld (SCAN_BULK),a
         ld (OPM_DIRECT),a
+        ld (AUTO_CAP),a
+        ld (AUTO_ENABLE),a
+        ld (AUTO_INVENTORY),a
         dec a
         ld (CORE_SLOT),a
         ld (AUTO_OPM_SLOT),a
@@ -125,7 +132,61 @@ choose:
         ld hl,#menu_text
         call puts
         call 0x0156
+        ld a,#0x6b             ; negotiate the idle mailbox without changing B8
+        out (#0x40),a
+        ld a,#0x69
+        out (#0x40),a
+        call auto_receive
+        cp #0x5a
+        jr nz,choose_key
+        ld (AUTO_CAP),a
+        ld a,#6
+        call 0x0141             ; hold SHIFT during entry for a manual boot
+        bit 0,a
+        jr z,choose_key
+        ld a,#1
+        ld (AUTO_ENABLE),a
+        ld hl,#auto_enabled_text
+        call puts
+        jp scan_automatic
+
+auto_receive:
+        ld de,#1024
+auto_receive_wait:
+        in a,(#0x42)
+        cp #0x5a
+        ret z
+        cp #0x42
+        ret z
+        cp #0x50
+        ret z
+        dec de
+        ld a,d
+        or e
+        jr nz,auto_receive_wait
+        ret
+
 choose_key:
+        ld a,(AUTO_ENABLE)
+        or a
+        jr z,choose_read
+        call 0x009c             ; CHSNS leaves Z set if the keyboard buffer is empty
+        jr nz,choose_read
+        ld a,#0x20
+        out (#0x43),a
+        call auto_receive
+        cp #0x42
+        jp z,scan_automatic
+        cp #0x50
+        jp z,timed_run
+        cp #0x5a
+        jr nz,auto_mailbox_lost
+        halt                    ; poll at most once per video IRQ while idle
+        jr choose_key
+auto_mailbox_lost:
+        xor a
+        ld (AUTO_ENABLE),a
+choose_read:
         call 0x009f
         and #0xdf
         cp #27
@@ -149,6 +210,8 @@ choose_key:
         or a
         jr z,choose_key
         ld a,b
+        cp #0x54
+        jp z,auto_toggle
         cp #0x46
         jp z,opm_toggle
         cp #0x55
@@ -831,17 +894,23 @@ timed_slot_frame:
         add hl,de
         ld a,(SLOT_READY_MODE)
         cp (hl)
-        jr z,timed_slot_selected
+        jr nz,timed_slot_auto
+        ld e,a
+        ld a,(SLOT_READY_ID)
+        jr timed_slot_selected
+timed_slot_auto:
         ld a,(hl)
         cp #0x4f
         jp nz,timed_slot_bad
-        call timed_auto_opm
-        jp c,timed_slot_bad
-        ld a,#0x4f
+        ld a,(AUTO_OPM_SLOT)
+        cp #0xfe
+        jp nc,timed_slot_bad
+        ld e,#0x4f
 timed_slot_selected:
-        ld (SLOT_MODE),a
-        ld a,(SLOT_READY_ID)
         ld (SCAN_SLOT),a
+        ld (SLOT_PLAY_ID),a
+        ld a,e
+        ld (SLOT_MODE),a
         ld a,(SLOT_PLAYING)
         or a
         jr nz,timed_slot_prepare
@@ -1023,19 +1092,6 @@ opm_restore_primary:
         out (#0xa8),a
         ret
 
-timed_auto_opm:
-        ld a,(AUTO_OPM_SLOT)
-        cp #0xfe
-        jr nc,timed_auto_opm_missing
-        ld (SLOT_READY_ID),a
-        ld a,#0x4f
-        ld (SLOT_READY_MODE),a
-        or a
-        ret
-timed_auto_opm_missing:
-        scf
-        ret
-
 timed_slot_kinds: .ascii "OCIN"
 timed_psg:
         ld a,(UCOUNT)
@@ -1196,15 +1252,16 @@ leave_menu:
         out (#0x40),a
         ret
 
-; Only scan when explicitly requested at the idle menu. IRQs stay disabled
-; while a chip timer is active and are restored before printing each result.
+; Scan at boot or while idle. A confirmed manual scan uses the same probes.
+scan_automatic:
+        ld a,#1
+        ld (SCAN_BULK),a
+        jr scan_confirmed
 scan_bulk:
         ld a,(PLAY_OK)
         or a
         jp z,show_menu
         ld (SCAN_BULK),a
-        ld a,#0xff
-        ld (AUTO_OPM_SLOT),a
 scan_sound:
         ld hl,#scan_prompt
         call puts
@@ -1212,6 +1269,13 @@ scan_sound:
         and #0xdf
         cp #0x59
         jp nz,scan_finish
+scan_confirmed:
+        ld a,(SCAN_BULK)
+        or a
+        jr z,scan_clear_data
+        ld a,#0xff
+        ld (AUTO_OPM_SLOT),a
+scan_clear_data:
         xor a
         ld hl,#SCAN_DATA
         ld (hl),a
@@ -1276,6 +1340,24 @@ scan_finish:
         xor a
         ld (SCAN_BULK),a
         jr show_menu
+auto_toggle:
+        ld a,(AUTO_CAP)
+        or a
+        jp z,show_menu
+        ld a,(AUTO_ENABLE)
+        xor #1
+        ld (AUTO_ENABLE),a
+        ld hl,#auto_manual_text
+        jr z,auto_print_mode
+        ld hl,#auto_enabled_text
+        call puts
+        ld a,(AUTO_INVENTORY)
+        or a
+        jp z,scan_automatic
+        jp show_menu
+auto_print_mode:
+        call puts
+        jp show_menu
 opm_toggle:
         ld a,(OPM_DIRECT)
         xor #1
@@ -1484,6 +1566,8 @@ scan_send_loop:
         djnz scan_send_loop
         ld a,#0x5a
         out (#0x43),a
+        ld a,#1
+        ld (AUTO_INVENTORY),a
         ld hl,#scan_sent
         call puts
         jp scan_finish
@@ -2628,7 +2712,7 @@ timed_slot_silence:
         ld a,(SLOT_PLAYING)
         or a
         ret z
-        ld a,(SLOT_READY_ID)
+        ld a,(SLOT_PLAY_ID)
         ld (SCAN_SLOT),a
         ld a,(SLOT_PLAYING)
         ld e,#0
@@ -2652,7 +2736,13 @@ timed_slot_scci_off:
 timed_slot_opm_off:
         ld hl,#0x3ff0
         ld d,#8
-        jp selected_pair
+        ld e,#0
+        ld b,#8
+timed_slot_opm_keyoff:
+        call selected_pair
+        inc e
+        djnz timed_slot_opm_keyoff
+        ret
 timed_slot_opnb_off:
         ld hl,#0x7c00
         ld d,#8
@@ -2784,7 +2874,7 @@ banner:  .ascii "MSXpi VGM Receiver by EMEF2247"
          .db 13,10
          .ascii "Special thanks to ITOKEN"
          .db 13,10
-         .ascii "Scan build: VGMOPM1.ROM"
+         .ascii "Receiver: VGMAUTO1.ROM"
          .db 13,10
          .db 13,10,0
 menu_text:
@@ -2793,7 +2883,7 @@ menu_text:
 key_menu:
          .ascii "D: Fixed test  U: USB test  P: VGM"
          .db 13,10
-         .ascii "F: OPM write mode (default WRSLT)"
+         .ascii "F: OPM write mode  T: Auto/manual"
          .db 13,10
 scan_only_menu:
          .ascii "C: I/O scan  I: OPL trace  L: PSG/OPLL"
@@ -2801,6 +2891,12 @@ scan_only_menu:
          .ascii "S: Slot test  A: Assign AUDIO  Esc: Exit"
          .db 13,10
          .ascii "B: PC setup scan  K: SoundCoreSLOT"
+         .db 13,10,0
+auto_manual_text:
+         .ascii "Manual: P to play, B then Y to scan"
+         .db 13,10,0
+auto_enabled_text:
+         .ascii "Auto: USB play and scan"
          .db 13,10,0
 opm_mode_legacy:
          .ascii "OPM mode: WRSLT"

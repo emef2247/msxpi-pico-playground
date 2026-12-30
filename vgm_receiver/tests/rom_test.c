@@ -17,6 +17,7 @@ enum Scan { NO_SCAN, SCAN_MOON, SCAN_AUDIO, SCAN_ABSENT, SCAN_CANCEL,
             SCAN_DUAL_OPN, SCAN_OPN_AND_OPNA, SCAN_NO_TIMER, SCAN_NO_SSG, SCAN_STUCK_BUSY,
             SCAN_Y8950_SECOND, SCAN_OPL_LEGACY, SCAN_OPN3, SCAN_OPN3_COMPAT, SCAN_OPL4,
             TRACE_AUDIO, TRACE_MOON, ASSIGN_AUDIO, BULK_SCAN, CORE_SCAN };
+enum AutoMode { OLD_PICO, AUTO_BOOT, AUTO_RESCAN, AUTO_SHIFT };
 enum OplKind { OPL_NONE, OPL_LEGACY, OPL3_L, OPL4, Y8950 };
 enum { REQUEST = 0x10, BEGIN = 0x11, READ_DONE = 0x12, BLOCK_DONE = 0x13, FINISH = 0x14, ABORT = 0x15,
        FIRST_WRITE = 0x16, BAD_FRAME = 0x17, VGM_INFO = 0x18, VGM_START = 0x19, BUSY_TIMEOUT = 0x1a };
@@ -58,6 +59,10 @@ typedef struct {
     unsigned busy_timeouts, profile_bytes, profile_retries, profile_headers, profile_acks, profile_polls;
     bool profile, profile_select;
     bool direct, stuck, toggled;
+    enum AutoMode auto_mode;
+    bool auto_select;
+    uint8_t mailbox;
+    unsigned scans, polls;
     uint8_t primary, secondary;
     unsigned maps, restores, secondary_writes, direct_writes;
     enum Scan scan;
@@ -124,7 +129,18 @@ static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, vo
     }
     if (fetch && addr == 0xa2 && m->screen_len + 1 < sizeof m->screen)
         m->screen[m->screen_len++] = z80ex_get_reg(cpu, regAF) >> 8;
+    if (fetch && addr == 0x141 && m->auto_mode != OLD_PICO) {
+        const unsigned row = z80ex_get_reg(cpu, regAF) >> 8;
+        z80ex_set_reg(cpu, regAF, row == 6 && m->auto_mode != AUTO_SHIFT ? 0x100 : 0);
+        return 0xc9;
+    }
+    if (fetch && addr == 0x9c) {
+        assert(m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN);
+        z80ex_set_reg(cpu, regAF, m->finished && m->repeated ? 0 : 0x40);
+        return 0xc9;
+    }
     if (fetch && addr == 0x9f) {
+        if (m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN) assert(m->finished && m->repeated);
         int key = m->scenario >= VGM_CLEAN ? 'P' : m->scenario >= USB_CLEAN ? 'U' : 'D';
         if (m->scenario == ABSENT || m->scenario == LEGACY) key = 27;
         if (m->scenario == VGM_OPLL && m->keys++ == 0) key = 'L';
@@ -289,6 +305,11 @@ static Z80EX_BYTE port_read(Z80EX_CONTEXT *cpu, Z80EX_WORD port, void *arg) {
             return kind == OPL3_L && chip->address == 2 ? chip->timer : 0xff;
         }
         case 0x42:
+            if (m->mailbox) {
+                const uint8_t reply = m->mailbox;
+                m->mailbox = 0;
+                return reply;
+            }
             if (m->cycles < m->ready_at || m->next >= m->frame_size) return 0;
             if (m->scenario >= VGM_CLEAN && m->requested && m->next == 0 && m->frame[1] >= 1 && m->frame[1] <= 32) {
                 m->phase = 2;
@@ -376,6 +397,8 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
     switch (port & 0xff) {
         case 0x40:
             if (val == 0x6a) m->profile_select = true;
+            if (m->auto_select && val == 0x69) m->mailbox = 0x5a;
+            m->auto_select = val == 0x6b && m->auto_mode != OLD_PICO;
             m->selected = val == 0x69;
             break;
         case 0xa0: m->reg = val & 15; break;
@@ -432,7 +455,29 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                 if (m->inventory_count==sizeof m->inventory) m->inventory_active=false;
                 break;
             }
-            if (val==0x1b) { m->inventory_active=true; break; }
+            if (val == 0x20) {
+                assert(m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN);
+                assert(m->scans && !m->mailbox && !m->phase);
+                ++m->polls;
+                if (m->polls == 1) m->mailbox = 0x5a;
+                else if (m->auto_mode == AUTO_RESCAN && m->scans == 1) m->mailbox = 0x42;
+                else {
+                    if (m->finished) {
+                        assert(!m->repeated && m->writes == 3);
+                        assert(!memcmp(m->timed_writes, slot_tones[0], sizeof opll));
+                        ++m->repeated;
+                        m->requested=m->received=m->writes=m->finished=m->first_writes=0;
+                    }
+                    m->mailbox = 0x50;
+                }
+                break;
+            }
+            if (val==0x1b) {
+                ++m->scans;
+                m->inventory_count=0;
+                m->inventory_active=true;
+                break;
+            }
             switch (val) {
                 case REQUEST:
                     assert(m->next == m->frame_size &&
@@ -464,6 +509,9 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                         const bool extra = m->scenario >= VGM_OPLL;
                         const SoundWrite *rows = m->scenario >= VGM_OPM ? slot_tones[m->scenario - VGM_OPM] :
                                                  m->scenario == VGM_OPLL ? opll : m->scenario == VGM_AUDIO ? y8950 : layered;
+                        static const SoundWrite psg_only[] = {{0,0,0x40},{0,0,0x41},{0,0,0x42}};
+                        if ((m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN) && m->repeated)
+                            rows = psg_only;
                         const unsigned group = m->requested - 1, frames = m->direct ? 1 : extra ? 3 : sizeof starts / sizeof starts[0] - 1;
                         const unsigned n = group < frames ? m->direct ? 3 : extra ? 1 : starts[group + 1] - starts[group] : 0;
                         const unsigned start = extra ? group : starts[group];
@@ -550,6 +598,8 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                     m->frame[0] = 0xa5;
                     m->frame[1] = m->scenario == VGM_LONG ? 0x87 : m->scenario >= VGM_OPM ? 64 : m->scenario == VGM_OPLL ? 32 : m->scenario == VGM_AUDIO ? 16 :
                                   (m->scenario == VGM_CLEAN || m->scenario == VGM_BUSY) ? 7 : 1;
+                    if ((m->auto_mode == AUTO_BOOT || m->auto_mode == AUTO_RESCAN) && m->repeated)
+                        m->frame[1] = 1;
                     m->frame[2] = 0x5a;
                     m->frame_size = 3;
                     m->next = 0;
@@ -566,8 +616,8 @@ static Z80EX_BYTE interrupt_bus(Z80EX_CONTEXT *cpu, void *arg) {
     return 0xff; // RST 38h (IM0).
 }
 
-static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan, bool repeat, bool profile, bool direct, bool stuck) {
-    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .profile = profile, .direct = direct, .stuck = stuck, .primary = 0xe4, .secondary = 0xaa, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
+static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan, bool repeat, bool profile, bool direct, bool stuck, enum AutoMode auto_mode) {
+    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .profile = profile, .direct = direct, .stuck = stuck, .auto_mode = auto_mode, .primary = 0xe4, .secondary = 0xaa, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
     memcpy(m.mem + 0x4000, rom, 16384);
     m.mem[0x141] = 0x3e; m.mem[0x142] = scenario == NO_V_KEY ? 8 : 0; m.mem[0x143] = 0xc9;
     m.mem[0x38] = 0xfb; m.mem[0x39] = 0xc9; // EI; RET.
@@ -587,6 +637,17 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
     }
     assert(z80ex_get_reg(cpu, regPC) == 0x3000 && !m.selected);
     z80ex_destroy(cpu);
+    if (auto_mode == AUTO_BOOT || auto_mode == AUTO_RESCAN) {
+        assert(m.scans == (auto_mode == AUTO_RESCAN ? 2u : 1u) && m.repeated == 1 && m.keys == 1);
+        assert(m.finished == 1 && m.writes == 3 && m.received == 3 && m.timed_writes[2].value == 0x42);
+        assert(m.mem[0xc3a0] == 0x86 && m.mem[0xc323] == 1);
+        puts("USB automatic boot/scan/play: OPM then PSG, slot inventory retained");
+        return;
+    }
+    if (auto_mode == AUTO_SHIFT) {
+        assert(m.scans == 1 && !m.polls && m.keys >= 4);
+        puts("Automatic receiver with Shift boot: manual B -> Y and P verified");
+    }
     if (direct) {
         assert(m.primary == 0xe4 && m.secondary == 0xaa && m.maps == 1 && m.restores == 1);
         assert(m.secondary_writes == (scan == BULK_SCAN ? 2u : 0u));
@@ -623,7 +684,7 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
         assert(strstr(m.screen, "MSXpi hardware design by Piigaa\r\n"
                       "Special thanks to Niga\r\n"
                       "Special thanks to ITOKEN\r\n"
-                      "Scan build: VGMOPM1.ROM\r\n"));
+                      "Receiver: VGMAUTO1.ROM\r\n"));
     }
     if (scan) {
         if (scan != ASSIGN_AUDIO) assert(strstr(m.screen, "Check that I/O ports do not overlap."));
@@ -759,7 +820,7 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
 }
 
 static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
-    run_case(rom,scenario,scan,false,false,false,false);
+    run_case(rom,scenario,scan,false,false,false,false,OLD_PICO);
 }
 
 int main(int argc, char **argv) {
@@ -774,9 +835,12 @@ int main(int argc, char **argv) {
     run(rom, ABSENT, SCAN_DUAL_OPN);
     run(rom, VGM_LONG, NO_SCAN);
     run(rom, VGM_OPM, BULK_SCAN);
-    run_case(rom,VGM_OPM,BULK_SCAN,true,false,false,false);
-    run_case(rom,VGM_CLEAN,NO_SCAN,false,true,false,false);
-    run_case(rom,VGM_OPM,NO_SCAN,false,false,true,false);
-    run_case(rom,VGM_OPM,BULK_SCAN,true,true,true,false);
-    run_case(rom,VGM_OPM,BULK_SCAN,false,false,true,true);
+    run_case(rom,VGM_OPM,BULK_SCAN,true,false,false,false,OLD_PICO);
+    run_case(rom,VGM_CLEAN,NO_SCAN,false,true,false,false,OLD_PICO);
+    run_case(rom,VGM_OPM,NO_SCAN,false,false,true,false,OLD_PICO);
+    run_case(rom,VGM_OPM,BULK_SCAN,true,true,true,false,OLD_PICO);
+    run_case(rom,VGM_OPM,BULK_SCAN,false,false,true,true,OLD_PICO);
+    run_case(rom,VGM_OPM,BULK_SCAN,false,false,false,false,AUTO_BOOT);
+    run_case(rom,VGM_OPM,BULK_SCAN,false,false,false,false,AUTO_RESCAN);
+    run_case(rom,VGM_OPM,BULK_SCAN,false,false,false,false,AUTO_SHIFT);
 }

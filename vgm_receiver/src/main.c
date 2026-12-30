@@ -24,6 +24,8 @@ enum {
     FIRST_WRITE = 0x16, BAD_FRAME = 0x17, VGM_INFO = 0x18, VGM_START = 0x19, BUSY_TIMEOUT = 0x1a,
     SETUP_REQUIRED = 0x1c, PROFILE_DATA = 0x1d, PROFILE_HEADER = 0x1e, PROFILE_ACK = 0x1f,
     PROFILE_SELECT = 0x6a, PROFILE_PERIOD = 16,
+    AUTO_SELECT = 0x6b, AUTO_POLL = 0x20, AUTO_IDLE = 0x5a,
+    AUTO_PLAY = 0x50, AUTO_SCAN = 0x42,
     BLOCKS = PSG_BLOCKS, RECORDS = PSG_RECORDS, RECORD_BYTES = PSG_RECORD_BYTES
 };
 enum { READ_SM = 0, CONTROL_SM = 0, PROBE_SM = 1 };
@@ -79,7 +81,7 @@ static bool profile_supported;
 
 enum { SCAN_BEGIN = 0x1b, SCAN_BYTES = 25 };
 static uint8_t inventory[SCAN_BYTES];
-static bool scan_ready;
+static bool scan_ready, scan_requested;
 static critical_section_t report_lock;
 static critical_section_t upload_lock;
 static enum { UPLOAD_EMPTY, UPLOAD_READY, UPLOAD_ACTIVE } upload_state;
@@ -228,7 +230,8 @@ static void bus_worker(void) {
     TraceBin trace = {0};
     uint32_t trace_first = 0;
     uint8_t metadata[] = {PSG_FRAME_MARKER, 0, 0x5a};
-    bool session = false, profile_select = false, profile_rom = false, profile_active = false;
+    bool session = false, profile_rom = false, profile_active = false, auto_rom = false;
+    uint8_t previous_select = 0;
     ProfileRange ranges[PROFILE_RANGES] = {0};
     unsigned seen[PROFILE_RANGES][CHIP_COUNT] = {{0}};
     int profile_range = -1;
@@ -245,14 +248,22 @@ static void bus_worker(void) {
             const uint8_t port = sample, data = sample >> PIN_DATA;
             changed = true;
             if (port == PORT_SELECT) {
-                if (data == DEVICE_ID && !report.selected) profile_rom = profile_select;
-                profile_select = data == PROFILE_SELECT;
+                const bool auto_boot = data == DEVICE_ID && previous_select == AUTO_SELECT;
+                if (data == DEVICE_ID && !report.selected) profile_rom = previous_select == PROFILE_SELECT;
+                previous_select = data;
                 report.last_select = data;
                 ++report.selects;
                 if (data == DEVICE_ID) ++report.select69;
                 if (data == DEVICE_ID && !report.selected) {
                     select_reader();
                     report.selected = true;
+                    if (auto_boot) {
+                        auto_rom = true;
+                        critical_section_enter_blocking(&report_lock);
+                        scan_ready = scan_requested = false;
+                        critical_section_exit(&report_lock);
+                        pio_sm_put(pio0, READ_SM, AUTO_IDLE);
+                    }
                 } else if (data != DEVICE_ID && report.selected) {
                     scan_count = SCAN_BYTES + 1;
                     release_reader();
@@ -284,8 +295,20 @@ static void bus_worker(void) {
                         critical_section_enter_blocking(&report_lock);
                         memcpy(inventory, scan, sizeof inventory);
                         scan_ready = true;
+                        scan_requested = false;
                         critical_section_exit(&report_lock);
                     }
+                } else if (data == AUTO_POLL && auto_rom && !session && stage == IDLE) {
+                    if (fifo_pending()) continue;
+                    critical_section_enter_blocking(&report_lock);
+                    const bool want_scan = scan_requested;
+                    critical_section_exit(&report_lock);
+                    critical_section_enter_blocking(&upload_lock);
+                    const bool want_play = track_state == TRACK_READY;
+                    const bool busy = track_state == TRACK_ACTIVE;
+                    critical_section_exit(&upload_lock);
+                    // Only the idle ROM polls. Keep the response out of the frame DMA path.
+                    pio_sm_put(pio0, READ_SM, !busy && want_scan ? AUTO_SCAN : want_play ? AUTO_PLAY : AUTO_IDLE);
                 } else if (data == SCAN_BEGIN && !session && stage == IDLE) {
                     scan_count = 0;
                     scan_started = now;
@@ -642,12 +665,13 @@ static void show_trace(uint32_t ticket, unsigned requested) {
 static bool timing_command(const char *line, size_t length) {
     if (length < 4 || line[0] != 'L') return false;
     if (length == 5 && !memcmp(line, "LINFO", 5)) {
-        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1 PROFILE1");
+        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1 PROFILE1 AUTO1");
         return true;
     }
     if (length == 5 && !memcmp(line, "LSCAN", 5)) {
         critical_section_enter_blocking(&report_lock);
         scan_ready = false;
+        scan_requested = true;
         critical_section_exit(&report_lock);
         puts("OK LSCAN 1");
         return true;

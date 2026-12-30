@@ -110,7 +110,7 @@ def play_track(port, track, wait, *, trace=False):
         if command_reply(port, b"LEND\n", "OK VREADY ") != f"OK VREADY {ticket}":
             raise ValueError("Unexpected VGM upload ticket.")
         print(f"OK VREADY {ticket}: {len(track.writes)} writes, {track.duration_us / 1e6:.3f} s.", flush=True)
-        print("Press P at the MSX receiver menu.", flush=True)
+        print("Waiting for MSX playback. In manual mode, press P.", flush=True)
         if track.ignored:
             print(f"Skipped {track.ignored} unsupported chip, non-FM OPNA, I/O or PCM commands.")
         if track.clock_hz and abs(track.clock_hz - 1789773) > 2:
