@@ -57,6 +57,10 @@ CORE_SLOT = 0xc39f           ; explicit SoundCoreSLOT override, FF if unset
 AUTO_OPM_SLOT = 0xc3a0       ; SFG scan: FF none, FE multiple
 PROFILE_ACTIVE = 0xc3a1
 PROFILE_RETRIES = 0xc3a2
+OPM_DIRECT = 0xc3a4
+OPM_PRIMARY = 0xc3a5
+OPM_SECONDARY = 0xc3a6
+OPM_TEMP_PRIMARY = 0xc3a7
 
 init:
         ld a,#5
@@ -75,6 +79,7 @@ init:
         ld (OPLL_SCAN_DONE),a
         ld (SLOT_READY_MODE),a
         ld (SCAN_BULK),a
+        ld (OPM_DIRECT),a
         dec a
         ld (CORE_SLOT),a
         ld (AUTO_OPM_SLOT),a
@@ -144,6 +149,8 @@ choose_key:
         or a
         jr z,choose_key
         ld a,b
+        cp #0x46
+        jp z,opm_toggle
         cp #0x55
         jp z,usb_run
         cp #0x50
@@ -862,6 +869,13 @@ timed_slot_enable_opnb:
 timed_slot_enable:
         call selected_write
 timed_slot_prepare:
+        ld a,(SLOT_MODE)
+        cp #0x4f
+        jr nz,timed_slot_legacy
+        ld a,(OPM_DIRECT)
+        or a
+        jp nz,timed_opm_direct
+timed_slot_legacy:
         ld a,(UCOUNT)
         ld b,a
         ld c,#1
@@ -899,6 +913,116 @@ timed_slot_written:
 timed_slot_more:
         djnz timed_slot_next
         jp timed_ack
+; With IRQs off, keep page 0 mapped for this entire OPM payload.
+; Page 1 holds this code. Page 3 must be visible except during FFFFh access.
+timed_opm_direct:
+        call opm_map_page0
+        ld a,(UCOUNT)
+        ld b,a
+        ld c,#1
+timed_opm_direct_next:
+        ld hl,#256
+timed_opm_direct_busy:
+        ld a,(#0x3ff1)
+        bit 7,a
+        jr z,timed_opm_direct_ready
+        dec hl
+        ld a,h
+        or l
+        jr nz,timed_opm_direct_busy
+        ld a,(UCOUNT)
+        sub b
+        ld e,a
+        ld d,#0
+        ld hl,(UTOTAL)
+        add hl,de
+        ld (UTOTAL),hl
+        call opm_restore_page0
+        ld a,#0x1a
+        out (#0x43),a
+        ld hl,#timed_opm_busy_text
+        jp timed_result
+timed_opm_direct_ready:
+        in a,(#0x42)
+        ld (#0x3ff0),a
+        nop
+        nop
+        in a,(#0x42)
+        ld (#0x3ff1),a
+        bit 0,c
+        jr z,timed_opm_direct_more
+        dec c
+        ld a,#0x16
+        out (#0x43),a
+timed_opm_direct_more:
+        djnz timed_opm_direct_next
+        call opm_restore_page0
+        jp timed_ack
+
+opm_map_page0:
+        in a,(#0xa8)
+        ld (OPM_PRIMARY),a
+        ld c,a
+        ld a,(SCAN_SLOT)
+        ld d,a
+        and #3
+        ld e,a
+        ld a,c
+        and #0xfc
+        or e
+        ld b,a
+        bit 7,d
+        jr z,opm_map_primary
+        ld a,e
+        rrca
+        rrca
+        ld h,a
+        ld a,b
+        and #0x3f
+        or h
+        ld h,a
+        ld a,d
+        rrca
+        rrca
+        and #3
+        ld l,a
+        ld a,h
+        out (#0xa8),a
+        ld a,(#0xffff)
+        cpl
+        ld d,a
+        and #0xfc
+        or l
+        ld (#0xffff),a
+        ld a,b
+        out (#0xa8),a
+        ld a,h
+        ld (OPM_TEMP_PRIMARY),a
+        ld a,d
+        ld (OPM_SECONDARY),a
+        ret
+opm_map_primary:
+        ld a,b
+        out (#0xa8),a
+        ret
+
+opm_restore_page0:
+        ld a,(OPM_PRIMARY)
+        ld b,a
+        ld a,(SCAN_SLOT)
+        bit 7,a
+        jr z,opm_restore_primary
+        ld a,(OPM_SECONDARY)
+        ld c,a
+        ld a,(OPM_TEMP_PRIMARY)
+        out (#0xa8),a
+        ld a,c
+        ld (#0xffff),a
+opm_restore_primary:
+        ld a,b
+        out (#0xa8),a
+        ret
+
 timed_auto_opm:
         ld a,(AUTO_OPM_SLOT)
         cp #0xfe
@@ -1151,6 +1275,16 @@ scan_after_io:
 scan_finish:
         xor a
         ld (SCAN_BULK),a
+        jr show_menu
+opm_toggle:
+        ld a,(OPM_DIRECT)
+        xor #1
+        ld (OPM_DIRECT),a
+        ld hl,#opm_mode_legacy
+        jr z,opm_show_mode
+        ld hl,#opm_mode_direct
+opm_show_mode:
+        call puts
 show_menu:
         ld hl,#key_menu
         ld a,(PLAY_OK)
@@ -2650,7 +2784,7 @@ banner:  .ascii "MSXpi VGM Receiver by EMEF2247"
          .db 13,10
          .ascii "Special thanks to ITOKEN"
          .db 13,10
-         .ascii "Scan build: VGMPROF1.ROM"
+         .ascii "Scan build: VGMOPM1.ROM"
          .db 13,10
          .db 13,10,0
 menu_text:
@@ -2659,6 +2793,8 @@ menu_text:
 key_menu:
          .ascii "D: Fixed test  U: USB test  P: VGM"
          .db 13,10
+         .ascii "F: OPM write mode (default WRSLT)"
+         .db 13,10
 scan_only_menu:
          .ascii "C: I/O scan  I: OPL trace  L: PSG/OPLL"
          .db 13,10
@@ -2666,6 +2802,15 @@ scan_only_menu:
          .db 13,10
          .ascii "B: PC setup scan  K: SoundCoreSLOT"
          .db 13,10,0
+opm_mode_legacy:
+         .ascii "OPM mode: WRSLT"
+         .db 13,10,0
+opm_mode_direct:
+         .ascii "OPM mode: Direct"
+         .db 13,10,0
+timed_opm_busy_text:
+         .ascii "OPM BUSY timeout. Writes (hex): "
+         .db 0
 scan_sent:
          .ascii "Inventory sent to MSXpi USB."
          .db 13,10,0

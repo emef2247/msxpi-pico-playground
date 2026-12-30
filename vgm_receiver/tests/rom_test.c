@@ -57,6 +57,9 @@ typedef struct {
     unsigned ready_at, first_writes, bad_frames;
     unsigned busy_timeouts, profile_bytes, profile_retries, profile_headers, profile_acks, profile_polls;
     bool profile, profile_select;
+    bool direct, stuck, toggled;
+    uint8_t primary, secondary;
+    unsigned maps, restores, secondary_writes, direct_writes;
     enum Scan scan;
     unsigned keys, scan_accesses;
     OpnProbe opn[2];
@@ -107,6 +110,18 @@ static void write_timed(Machine *m, unsigned target, uint8_t reg, uint8_t val) {
 
 static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, void *arg) {
     Machine *m = arg;
+    if (m->primary != 0xe4) {
+        assert(!z80ex_get_reg(cpu, regIFF1));
+        if (addr == 0xffff) {
+            assert(m->primary >> 6 == 2);
+            return (uint8_t)~m->secondary;
+        }
+        if (addr == 0x3ff1) {
+            assert(m->phase == 2);
+            return m->stuck && m->direct_writes ? 0x80 : 0;
+        }
+        if (fetch || m->primary >> 6 != 3) assert(addr >= 0x4000 && addr < 0x8000);
+    }
     if (fetch && addr == 0xa2 && m->screen_len + 1 < sizeof m->screen)
         m->screen[m->screen_len++] = z80ex_get_reg(cpu, regAF) >> 8;
     if (fetch && addr == 0x9f) {
@@ -126,12 +141,16 @@ static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, vo
             if (m->scan == CORE_SCAN && m->keys < 4) key = "K1BY"[m->keys];
             ++m->keys;
         }
+        if (key == 'P' && m->direct && !m->toggled) {
+            m->toggled = true;
+            key = 'F';
+        }
         if (m->scenario>=VGM_CLEAN && (m->finished || m->aborted || m->bad_frames || m->busy_timeouts)) {
             key=27;
             if (m->repeat && m->finished && !m->repeated) {
                 ++m->repeated;
                 m->requested=m->received=m->writes=m->finished=m->first_writes=0;
-                key='P';
+                key = m->direct ? 'F' : 'P';
             }
         }
         z80ex_set_reg(cpu, regAF, key << 8);
@@ -140,6 +159,8 @@ static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, vo
         const uint8_t slot = z80ex_get_reg(cpu, regAF) >> 8;
         const uint16_t hl = z80ex_get_reg(cpu, regHL);
         const uint8_t value = z80ex_get_reg(cpu, regDE);
+        if (hl == 0x3ff0 || hl == 0x3ff1)
+            assert(!m->direct || m->phase != 2 || m->repeated);
         if (addr == 0x000c) {
             uint8_t result = 0xff;
             if (m->scan == BULK_SCAN || m->scan == CORE_SCAN) {
@@ -206,13 +227,32 @@ static Z80EX_BYTE memory_read(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, int fetch, vo
 
 static void memory_write(Z80EX_CONTEXT *cpu, Z80EX_WORD addr, Z80EX_BYTE val, void *arg) {
     (void)cpu;
-    ((Machine *)arg)->mem[addr] = val;
+    Machine *m = arg;
+    if (m->primary >> 6 != 3) {
+        assert(addr == 0xffff && m->primary >> 6 == 2);
+        m->secondary = val;
+        ++m->secondary_writes;
+        return;
+    }
+    if (m->primary != 0xe4 && (addr == 0x3ff0 || addr == 0x3ff1)) {
+        assert(m->phase == 2 && m->direct);
+        if (m->scan == BULK_SCAN) assert(m->primary == 0xe6 && m->secondary == 0xa9);
+        else assert(m->primary == 0xe7 && m->secondary == 0xaa);
+        if (addr == 0x3ff0) m->cart_reg = val;
+        else {
+            ++m->direct_writes;
+            write_timed(m, 32, m->cart_reg, val);
+        }
+        return;
+    }
+    m->mem[addr] = val;
 }
 
 static Z80EX_BYTE port_read(Z80EX_CONTEXT *cpu, Z80EX_WORD port, void *arg) {
     (void)cpu;
     Machine *m = arg;
     const unsigned low = port & 0xff;
+    if (low == 0xa8) return m->primary;
     if (m->scan && low >= 0x12 && low <= 0x15) {
         assert(port == low);
         const unsigned bank = (low - 0x12) / 2;
@@ -264,6 +304,14 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
     (void)cpu;
     Machine *m = arg;
     const unsigned low = port & 0xff;
+    if (low == 0xa8) {
+        assert(m->phase == 2 && !z80ex_get_reg(cpu, regIFF1));
+        assert((val & 0x3c) == (m->primary & 0x3c));
+        if (m->primary == 0xe4) ++m->maps;
+        if (val == 0xe4) ++m->restores;
+        m->primary = val;
+        return;
+    }
     if (m->scan && (low == 0xc6 || low == 0xc7)) {
         if (low == 0xc6) m->moon_upper_reg = val;
         else {
@@ -416,8 +464,8 @@ static void port_write(Z80EX_CONTEXT *cpu, Z80EX_WORD port, Z80EX_BYTE val, void
                         const bool extra = m->scenario >= VGM_OPLL;
                         const SoundWrite *rows = m->scenario >= VGM_OPM ? slot_tones[m->scenario - VGM_OPM] :
                                                  m->scenario == VGM_OPLL ? opll : m->scenario == VGM_AUDIO ? y8950 : layered;
-                        const unsigned group = m->requested - 1, frames = extra ? 3 : sizeof starts / sizeof starts[0] - 1;
-                        const unsigned n = group < frames ? extra ? 1 : starts[group + 1] - starts[group] : 0;
+                        const unsigned group = m->requested - 1, frames = m->direct ? 1 : extra ? 3 : sizeof starts / sizeof starts[0] - 1;
+                        const unsigned n = group < frames ? m->direct ? 3 : extra ? 1 : starts[group + 1] - starts[group] : 0;
                         const unsigned start = extra ? group : starts[group];
                         m->frame[1] = m->scenario == VGM_STOP ? 0xff : n;
                         m->frame[2] = group;
@@ -518,8 +566,8 @@ static Z80EX_BYTE interrupt_bus(Z80EX_CONTEXT *cpu, void *arg) {
     return 0xff; // RST 38h (IM0).
 }
 
-static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan, bool repeat, bool profile) {
-    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .profile = profile, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
+static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan, bool repeat, bool profile, bool direct, bool stuck) {
+    Machine m = {.scenario = scenario, .scan = scan, .repeat = repeat, .profile = profile, .direct = direct, .stuck = stuck, .primary = 0xe4, .secondary = 0xaa, .psg = {[7] = 0x40}, .opn = {{.ssg = 0x21}, {.ssg = 0x43}}};
     memcpy(m.mem + 0x4000, rom, 16384);
     m.mem[0x141] = 0x3e; m.mem[0x142] = scenario == NO_V_KEY ? 8 : 0; m.mem[0x143] = 0xc9;
     m.mem[0x38] = 0xfb; m.mem[0x39] = 0xc9; // EI; RET.
@@ -539,6 +587,26 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
     }
     assert(z80ex_get_reg(cpu, regPC) == 0x3000 && !m.selected);
     z80ex_destroy(cpu);
+    if (direct) {
+        assert(m.primary == 0xe4 && m.secondary == 0xaa && m.maps == 1 && m.restores == 1);
+        assert(m.secondary_writes == (scan == BULK_SCAN ? 2u : 0u));
+        assert(m.direct_writes == (stuck ? 1u : 3u));
+        assert(m.first_writes == 1 && !m.aborted);
+        assert(!memcmp(m.timed_writes, slot_tones[0], m.direct_writes * sizeof(SoundWrite)));
+        assert(strstr(m.screen, "OPM mode: Direct"));
+        if (stuck) {
+            assert(m.busy_timeouts == 1 && m.writes == 1 && !m.finished);
+            assert(strstr(m.screen, "OPM BUSY timeout. Writes (hex): 0001"));
+        } else {
+            assert(m.received == 1 && m.finished == 1 && m.writes == 3);
+            assert(m.profile_headers == (profile ? (repeat ? 2u : 1u) : 0u));
+            assert(m.profile_acks == m.profile_headers);
+            if (repeat) assert(m.repeated == 1 && strstr(m.screen, "OPM mode: WRSLT"));
+        }
+        printf("Direct OPM slot %s: %u writes in one map/restore, BUSY timeout=%u\n",
+               scan == BULK_SCAN ? "expanded" : "primary", m.direct_writes, m.busy_timeouts);
+        return;
+    }
     if (repeat) {
         assert(m.repeated==1 && m.finished==1 && m.received==3 && m.writes==3);
         assert(m.inventory_count==26 && m.mem[0xc3a0]==0x86);
@@ -555,7 +623,7 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
         assert(strstr(m.screen, "MSXpi hardware design by Piigaa\r\n"
                       "Special thanks to Niga\r\n"
                       "Special thanks to ITOKEN\r\n"
-                      "Scan build: VGMPROF1.ROM\r\n"));
+                      "Scan build: VGMOPM1.ROM\r\n"));
     }
     if (scan) {
         if (scan != ASSIGN_AUDIO) assert(strstr(m.screen, "Check that I/O ports do not overlap."));
@@ -691,7 +759,7 @@ static void run_case(const uint8_t *rom, enum Scenario scenario, enum Scan scan,
 }
 
 static void run(const uint8_t *rom, enum Scenario scenario, enum Scan scan) {
-    run_case(rom,scenario,scan,false,false);
+    run_case(rom,scenario,scan,false,false,false,false);
 }
 
 int main(int argc, char **argv) {
@@ -706,6 +774,9 @@ int main(int argc, char **argv) {
     run(rom, ABSENT, SCAN_DUAL_OPN);
     run(rom, VGM_LONG, NO_SCAN);
     run(rom, VGM_OPM, BULK_SCAN);
-    run_case(rom,VGM_OPM,BULK_SCAN,true,false);
-    run_case(rom,VGM_CLEAN,NO_SCAN,false,true);
+    run_case(rom,VGM_OPM,BULK_SCAN,true,false,false,false);
+    run_case(rom,VGM_CLEAN,NO_SCAN,false,true,false,false);
+    run_case(rom,VGM_OPM,NO_SCAN,false,false,true,false);
+    run_case(rom,VGM_OPM,BULK_SCAN,true,true,true,false);
+    run_case(rom,VGM_OPM,BULK_SCAN,false,false,true,true);
 }
