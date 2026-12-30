@@ -671,7 +671,7 @@ static void show_trace(uint32_t ticket, unsigned requested) {
 static bool timing_command(const char *line, size_t length) {
     if (length < 4 || line[0] != 'L') return false;
     if (length == 5 && !memcmp(line, "LINFO", 5)) {
-        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1 PROFILE1 AUTO1 SCC1");
+        puts("OK LINFO SCAN7 STREAM1 SETUP1 TRACE1 PROFILE1 AUTO1 SCC1 OPM2");
         return true;
     }
     const bool scan_scc = length == 9 && !memcmp(line, "LSCAN SCC", 9);
@@ -683,8 +683,9 @@ static bool timing_command(const char *line, size_t length) {
         puts("OK LSCAN 1");
         return true;
     }
+    const bool scan_opm = length == 7 && !memcmp(line, "LSCAN3?", 7);
     const bool scan_extended = length == 7 && !memcmp(line, "LSCAN2?", 7);
-    if (scan_extended || (length == 6 && !memcmp(line, "LSCAN?", 6))) {
+    if (scan_opm || scan_extended || (length == 6 && !memcmp(line, "LSCAN?", 6))) {
         uint8_t snapshot[SCAN_BYTES];
         critical_section_enter_blocking(&report_lock);
         const bool ready = scan_ready;
@@ -694,7 +695,7 @@ static bool timing_command(const char *line, size_t length) {
         else {
             printf("SCAN ");
             for (unsigned i = 0; i < SCAN_BYTES; ++i)
-                printf("%02x", scan_extended || i < 5 ? snapshot[i] : snapshot[i] & 0x0f);
+                printf("%02x", scan_opm || i < 5 ? snapshot[i] : snapshot[i] & (scan_extended ? 0x3f : 0x0f));
             putchar('\n');
         }
         return true;

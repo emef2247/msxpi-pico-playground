@@ -27,7 +27,8 @@ static bool valid_register(unsigned target, unsigned reg) {
     if (target == TARGET_SCCI_SLOT) return reg < 0x20 || (reg >= 0xa0 && reg <= 0xaf);
     if (target == TARGET_OPNB_SLOT) return reg <= 0x0d;
     if (target < TARGET_SCCI_FIRST) return reg <= 0x8f || reg >= 0xe0;
-    return target < TARGET_COUNT && (reg <= 0xaf || reg >= 0xe0);
+    if (target < TARGET_OPM_FIRST) return reg <= 0xaf || reg >= 0xe0;
+    return target < TARGET_COUNT && (reg == 8 || reg >= 0x20);
 }
 
 static int nibble(char c) {

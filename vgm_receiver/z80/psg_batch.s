@@ -69,6 +69,8 @@ SCC_INDEX = 0xc3ad
 SCC_PAGE = 0xc3ae
 SCC_SLOTS = 0xc3b0              ; 20 slots, 10h SCC or 30h SCC-I
 SCC_USED = 0xc3c4               ; 20 slots, 43h SCC or 49h SCC-I
+OPM_VERIFIED = 0xc3d8           ; 20 slots, 40h if timer verified
+OPM_USED = 0xc3ec               ; 20 slots, encoded slot + 1 if used
 
 init:
         ld a,#5
@@ -91,7 +93,7 @@ init:
         ld hl,#SCC_SLOTS
         ld (hl),a
         ld de,#SCC_SLOTS+1
-        ld bc,#19
+        ld bc,#79
         ldir
         ld (AUTO_CAP),a
         ld (AUTO_ENABLE),a
@@ -592,6 +594,12 @@ timed_run:
         ld hl,#SCC_USED
         ld (hl),a
         ld de,#SCC_USED+1
+        ; Preserve the per-boot OPM verification table.
+        ld bc,#19
+        ldir
+        ld hl,#OPM_USED
+        ld (hl),a
+        ld de,#OPM_USED+1
         ld bc,#19
         ldir
         ld hl,#OPN_USED
@@ -903,8 +911,10 @@ timed_slot_bad:
         ld hl,#timed_slot_text
         jp timed_result
 timed_slot_frame:
-        cp #76
+        cp #96
         jp nc,timed_profile_target
+        cp #76
+        jp nc,timed_opm_indexed
         cp #36
         jp nc,timed_scc_frame
         sub #32
@@ -994,6 +1004,23 @@ timed_slot_more:
         jp timed_ack
 ; With IRQs off, keep page 0 mapped for this entire OPM payload.
 ; Page 1 holds this code. Page 3 must be visible except during FFFFh access.
+timed_opm_indexed:
+        sub #76
+        ld (SCC_INDEX),a
+        ld hl,#OPM_VERIFIED
+        call scc_index
+        bit 6,(hl)
+        jp z,timed_slot_bad
+        ld a,(SCC_INDEX)
+        call local_slot_id
+        jp c,timed_slot_bad
+        ld (SCAN_SLOT),a
+        inc a
+        ld d,a
+        ld a,(SCC_INDEX)
+        ld hl,#OPM_USED
+        call scc_index
+        ld (hl),d
 timed_opm_direct:
         call opm_map_page0
         ld a,(UCOUNT)
@@ -1274,7 +1301,7 @@ timed_ack:
         jp timed_request
 timed_profile_target:
         sub #0x80
-        cp #76
+        cp #96
         jp nc,timed_bad
         push af
         ld a,#0x1e               ; header is in Z80 registers
@@ -1627,7 +1654,10 @@ scan_local_loop:
         ld (SCAN_SLOT),a
         ld a,(SCAN_BULK)
         or a
-        call nz,scan_slot_signatures
+        jr z,scan_local_scc
+        call scan_slot_signatures
+        call scan_opm_inventory_slot
+scan_local_scc:
         ld a,(SCC_SCAN)
         or a
         call nz,scan_scc_slot
@@ -1694,9 +1724,6 @@ scan_local_next:
         ld a,(SCAN_BULK)
         or a
         jp z,show_menu
-        di
-        call scan_validate_opm
-        ei
         ld a,(SCC_SCAN)
         or a
         ld a,#0x1b
@@ -1806,14 +1833,20 @@ scan_scc_text:
 scan_scci_text:
         .asciz "SCC-I detected at slot "
 
-scan_validate_opm:
+scan_opm_inventory_slot:
+        ld a,(SCAN_INDEX)
+        ld hl,#OPM_VERIFIED
+        call scc_index
+        ld a,(hl)
+        or a
+        ret z
+        call scan_slot_record
         ld a,(AUTO_OPM_SLOT)
-        cp #0xfe
-        ret nc
-        ld (SCAN_SLOT),a
-        call slot_opm_probe
-        ret nc
-        ld a,#0xff
+        cp #0xff
+        ld a,#0xfe
+        jr nz,scan_opm_store_auto
+        ld a,(SCAN_SLOT)
+scan_opm_store_auto:
         ld (AUTO_OPM_SLOT),a
         ret
 
@@ -1839,15 +1872,14 @@ scan_slot_signatures:
         jr nz,scan_slot_audio
         ld a,#4
         call scan_slot_record
-        ld a,(AUTO_OPM_SLOT)
-        cp #0xff
-        jr nz,scan_slot_multiple_opm
-        ld a,(SCAN_SLOT)
-        jr scan_slot_store_opm
-scan_slot_multiple_opm:
-        ld a,#0xfe
-scan_slot_store_opm:
-        ld (AUTO_OPM_SLOT),a
+        di
+        call slot_opm_probe
+        ei
+        jr c,scan_slot_audio
+        ld a,(SCAN_INDEX)
+        ld hl,#OPM_VERIFIED
+        call scc_index
+        ld (hl),#0x40
 scan_slot_audio:
         ld de,#signature_audio
         ld hl,#0x0080
@@ -2038,6 +2070,27 @@ slot_opm:
         call slot_opm_probe
         ld hl,#slot_opm_none
         jp c,slot_print_trace
+        ; Convert the manually confirmed MSX slot ID to the inventory index.
+        ld a,(SCAN_SLOT)
+        ld b,a
+        and #3
+        ld c,a
+        add a,a
+        add a,a
+        add a,c
+        bit 7,b
+        jr z,slot_opm_record
+        ld c,a
+        ld a,b
+        rrca
+        rrca
+        and #3
+        inc a
+        add a,c
+slot_opm_record:
+        ld hl,#OPM_VERIFIED
+        call scc_index
+        ld (hl),#0x40
         ld hl,#slot_opm_ok
         jp slot_mark_ready
 slot_opm_probe:
@@ -2844,6 +2897,7 @@ timed_keyoff_opn14:
 timed_keyoff_opll:
         call timed_slot_silence
         call timed_scc_silence
+        call timed_opm_silence
         ld a,(OPLL_GATED)
         or a
         ret z
@@ -2968,6 +3022,26 @@ timed_slot_scci_off:
         call selected_write
         ld hl,#0xb000
         jp selected_write
+timed_opm_silence:
+        xor a
+        ld (SCC_INDEX),a
+timed_opm_silence_next:
+        ld a,(SCC_INDEX)
+        ld hl,#OPM_USED
+        call scc_index
+        ld a,(hl)
+        or a
+        jr z,timed_opm_silence_step
+        dec a
+        ld (SCAN_SLOT),a
+        call timed_slot_opm_off
+timed_opm_silence_step:
+        ld a,(SCC_INDEX)
+        inc a
+        ld (SCC_INDEX),a
+        cp #20
+        jr c,timed_opm_silence_next
+        ret
 timed_slot_opm_off:
         ld hl,#0x3ff0
         ld d,#8
@@ -3109,7 +3183,7 @@ banner:  .ascii "MSXpi VGM Receiver by EMEF2247"
          .db 13,10
          .ascii "Special thanks to ITOKEN"
          .db 13,10
-         .ascii "Receiver: VGMSCC1.ROM (OPM Direct)"
+         .ascii "Receiver: VGMOPM2.ROM (OPM Direct)"
          .db 13,10
          .db 13,10,0
 menu_text:
