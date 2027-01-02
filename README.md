@@ -6,6 +6,12 @@ Use at your own risk.
 
 ---
 
+## VGM receiver for MSXpi / MSXpi 用 VGM 受信側
+
+VGMStation と DeskTop Orchestra が使う MSX 側の受信 ROM と Pico 側のファームウェアは [`vgm_receiver/`](vgm_receiver/) にあります。配布済みバイナリに対応するタグ、ビルド手順、SHA-256 は [バージョン対応表](vgm_receiver/RELEASES.md) を参照してください。
+
+See the [receiver version table](vgm_receiver/RELEASES.md) for the source tags, build instructions and SHA-256 checksums of receiver pairs shipped with VGMStation and DeskTop Orchestra.
+
 ## 開発環境の立ち上げ
 
 以下は **WSL / Ubuntu 22.04** を想定した手順です。
